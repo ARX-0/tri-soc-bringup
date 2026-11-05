@@ -1,0 +1,19 @@
+# bringup.conf.example - copy to bringup.conf, or just run ./bringup.sh and answer the questions.
+# ---- ASKED ----
+# FPGA mode (paths on the FPGA PC)
+FPGA_OPENOCD_DIR=/media/gnr/scratch1/NSM/athiram/openocd_files_NSM
+FPGA_OPENOCD_BIN=openocd
+FPGA_OPENOCD_CFG=openocd_bscan2e.cfg
+FPGA_GDB_BIN=riscv64-unknown-elf-gdb
+FPGA_MOUNT_CMD=hwmountnfs        # mounts the shared tools, blank = none
+FPGA_ENV_CMD=v24                 # tool environment setup, blank = none
+GDB_ENV_CMD=riscvmul             # puts RISC-V GDB on PATH, blank = none
+# SIM mode (paths on this PC)
+TRISOC_ROOT=$HOME/Documents/NSM/trisoc
+SDK_ROOT=$HOME/Documents/NSM/trisoc_sdk
+SIM_SCRIPTS_DIR=$HOME/Documents/bringup/sim_scripts
+SIM_OCD_CFG=$HOME/Documents/NSM/trisoc_sdk/bsp/third_party/shakti_ocd.cfg
+SIM_TOOLS_PATH=/tools/hw_tools/gcc/riscv64/bin:/tools/hw_tools/v26/verilator_5.034/bin:/tools/hw_tools/bsc/bsc-2025.01.1-ubuntu-22.04/bin:/opt/openocd/bin:/opt/riscv/bin:/opt/spike/bin
+ASKED_FPGA=0
+ASKED_SIM=0
+# The log folder, the FPGA PC's IP and the password are asked on every run and are not stored here.

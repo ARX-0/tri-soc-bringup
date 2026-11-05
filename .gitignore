@@ -1,0 +1,6 @@
+bringup.conf
+bringup.conf.broken
+.claude/
+bringup_logs/
+*.log
+*.part
