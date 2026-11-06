@@ -12,7 +12,6 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib.sh
 . "$HERE/lib.sh"
 load_conf
-ensure_paths fpga
 
 SELF=$(readlink -f "$0")
 SESSION=fpga_bringup
@@ -121,8 +120,8 @@ target_in "umask 077; mkdir -p $RDIR; cat > $RDIR/pw" <<<"$PW"
 target_sh "umask 077; printf '#!/bin/sh\ncat $RDIR/pw\n' > $RDIR/askpass; chmod 700 $RDIR/askpass"
 unset PW
 
-# ---- 2. path check on the FPGA PC ----
-CHECK_PRE="${FPGA_ENV_CMD:-:}; ${GDB_ENV_CMD:-:}"
+# ---- 2. find the tools on the FPGA PC (asks only for what it cannot resolve), then the PASS/FAIL table ----
+resolve_paths fpga
 check_group fpga 1 || exit 1
 derive
 [ "$CHECK_ONLY" = 1 ] && exit 0
@@ -136,34 +135,40 @@ status "$SD" "SESSION: start ($([ -n "$FPGA_HOST" ] && echo remote || echo local
 say "logs: $SD"
 
 # ---- 4. rc files on the FPGA PC (load ~/.bashrc aliases, make sudo use the askpass) ----
+ENV_LINE=":"; has_val FPGA_ENV_SCRIPT && ENV_LINE="[ -f '$FPGA_ENV_SCRIPT' ] && . '$FPGA_ENV_SCRIPT'"
 mkrc() {  # mkrc <name> <commands>
 	target_in "cat > $RDIR/$1.rc" <<EOF
 [ -f ~/.bashrc ] && . ~/.bashrc
 shopt -s expand_aliases
 export SUDO_ASKPASS=$RDIR/askpass
 sudo() { command sudo -A "\$@"; }
-${FPGA_ENV_CMD}
+${ENV_LINE}
 $2
 EOF
 }
 wait_port='for i in $(seq 120); do ss -ltn | grep -q ":%s " && break; sleep 1; done'
 gdb_cmd() {  # gdb_cmd <cpu number> <port>: GDB also writes its own clean transcript (commands + output) on the FPGA PC
-	echo "$FPGA_GDB_BIN -ex 'set logging file $RLOG/gdb_cpu$1.log' -ex 'set logging overwrite off' -ex 'set logging enabled on' -ex 'set trace-commands on' -ex 'set remotetimeout unlimited' -ex 'target remote localhost:$2'"
+	echo "'$FPGA_GDB_BIN' -ex 'set logging file $RLOG/gdb_cpu$1.log' -ex 'set logging overwrite off' -ex 'set logging enabled on' -ex 'set trace-commands on' -ex 'set remotetimeout unlimited' -ex 'target remote localhost:$2'"
 }
-mkrc setup "${FPGA_MOUNT_CMD}
+MOUNT_CMD=""; has_val FPGA_MOUNT_CMD && MOUNT_CMD=$FPGA_MOUNT_CMD
+mountpoint_of() { printf '%s' "$1" | sed -n 's/.*mount[^&;|]* \([^ &;|]*\)$/\1/p'; }   # last word of the mount command
+mkrc setup "${MOUNT_CMD}
 exit"
 mkrc ocd   "cd '$FPGA_OPENOCD_DIR' && $FPGA_OPENOCD_CMD"
-mkrc gdb0  "${GDB_ENV_CMD}
-$(printf "$wait_port" 3333)
+mkrc gdb0  "$(printf "$wait_port" 3333)
 $(gdb_cmd 0 3333)"
-mkrc gdb1  "${GDB_ENV_CMD}
-$(printf "$wait_port" 3334)
+mkrc gdb1  "$(printf "$wait_port" 3334)
 $(gdb_cmd 1 3334)"
 
 # ---- 5. mount shared tools (needs the sudo askpass, so run it before the panes) ----
-if [ -n "$FPGA_MOUNT_CMD" ]; then
-	say "running: $FPGA_MOUNT_CMD"
-	eval "$(pane_cmd setup)" || true
+if [ -n "$MOUNT_CMD" ]; then
+	MP=$(mountpoint_of "$MOUNT_CMD")
+	if [ -n "$MP" ] && target_sh "findmnt -rn '$MP' >/dev/null"; then
+		say "$MP is already mounted - skipping the mount command"
+	else
+		say "running: $MOUNT_CMD"
+		eval "$(pane_cmd setup)" || true
+	fi
 fi
 
 # ---- 6. primary tmux window ----

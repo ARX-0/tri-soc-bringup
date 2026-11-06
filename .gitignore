@@ -4,3 +4,4 @@ bringup.conf.broken
 bringup_logs/
 *.log
 *.part
+.mcp.json

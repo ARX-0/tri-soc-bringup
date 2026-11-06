@@ -29,12 +29,11 @@ read -r -p "  choose [1/2]: " choice
 
 case "$choice" in
 	1)
-		ensure_paths fpga
-		# the FPGA path check runs inside fpga.sh, after the FPGA PC's IP and password are entered
+		# the FPGA tools live on the FPGA PC, so they are searched inside fpga.sh after the IP and password are entered
 		exec bash "$HERE/fpga.sh" $([ "$CHECK_ONLY" = 1 ] && echo --check)
 		;;
 	2)
-		ensure_paths sim
+		resolve_paths sim
 		check_group sim 1 || exit 1
 		[ "$CHECK_ONLY" = 1 ] && exit 0
 		exec bash "$HERE/sim.sh"

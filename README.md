@@ -11,11 +11,11 @@ One launcher for Tri-SoC work: **FPGA emulation** (OpenOCD + 2 GDB + 2 UART term
 git clone <this repo> && cd tri-soc-bringup
 ./bringup.sh          # 1 = FPGA, 2 = SIM
 ```
-First run asks for the paths it needs (Enter keeps the default, `-` leaves a value blank), runs a PASS/FAIL path check, and saves `bringup.conf`.
-`./bringup.sh --reconfigure` asks again, `--check` only checks.
+Paths are **found for you**: the script searches PATH, what your shell shorthands do (`riscvmul`, `v24`, `hwmountnfs` are resolved to the real tool dir / script / mount command) and the usual tool folders, lists what it found with version and a one-line description, and you pick a number (or `o` to type another path, `s` to skip an optional one). It only asks for values that are missing or no longer work. The picks are saved to `bringup.conf` as absolute paths, followed by a PASS/FAIL path check.
+`./bringup.sh --reconfigure` searches and asks again, `--check` only checks.
 
 ## FPGA mode
-Asked every run: **log folder**, **user@ip** (blank = this PC) and **password**. Nothing but the log folder is saved; the IP and password never touch disk.
+Asked every run: **log folder**, **user@ip** (blank = this PC) and **password**. Only the last log folder is remembered; the IP and password never touch disk. The FPGA tools are searched on the FPGA PC right after login.
 
 - **tmux window**: OpenOCD on top, GDB cpu0 (:3333) | GDB cpu1 (:3334) below.
 - **Two gtkterm windows** (UART0, UART1): set port and baud yourself.

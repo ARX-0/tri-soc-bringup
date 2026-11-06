@@ -67,7 +67,7 @@ pane_ocd() {
 	wait_port_pane "$d" $RBB_PORT 120 SIM || { read -r; return; }
 	status "$d" "SIM: port $RBB_PORT up"
 	status "$d" "OPENOCD: starting"
-	openocd -f "$SIM_OCD_CFG"
+	"$SIM_OPENOCD" -f "$SIM_OCD_CFG"
 	status "$d" "OPENOCD: exited (code $?)"
 	echo "OpenOCD exited"; read -r
 }
@@ -97,7 +97,7 @@ pane_gdb() {
 	  ${ELF:+file $ELF ; load         load a program yourself (slow over simulated JTAG)}
 	  Do NOT use 'monitor reset'.   Stop everything: bash $SELF stop   |   detach: Ctrl+b d
 	HINT
-	riscv64-unknown-elf-gdb -q -ex "set remotetimeout unlimited" -ex "target remote localhost:$GDB_PORT"
+	"$SIM_GDB" -q -ex "set remotetimeout unlimited" -ex "target remote localhost:$GDB_PORT"
 	status "$d" "GDB: exited"
 	echo "GDB exited. Stop everything with: bash $SELF stop"; read -r
 }
@@ -317,7 +317,7 @@ do_stop() {
 		say "no '$SESSION' session running"
 	fi
 	pkill -f "^$SIM_TAG( |$)" 2>/dev/null
-	pkill -f "^openocd -f $SIM_OCD_CFG" 2>/dev/null
+	pkill -f "^$SIM_OPENOCD -f $SIM_OCD_CFG" 2>/dev/null
 	sleep 1
 	local p; for p in $RBB_PORT 3333 3334; do port_up "$p" && say "WARNING: port $p still in use (another process owns it)"; done
 	if [ -d "$d" ] && { [ -f "$VCD" ] || compgen -G "$BIN_DIR/*rtl*.dump" >/dev/null; }; then collect_dumps "$d"; say "dumps moved to $d"; fi
