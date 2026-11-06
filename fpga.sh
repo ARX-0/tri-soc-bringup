@@ -100,7 +100,13 @@ read -r -p "  FPGA PC as user@ip (blank = this PC): " FPGA_HOST
 if [ -n "$FPGA_HOST" ] && [[ $FPGA_HOST != *@* ]]; then
 	read -r -p "  user name on $FPGA_HOST: " u; FPGA_HOST=$u@$FPGA_HOST
 fi
-read -r -s -p "  password (ssh login and sudo): " PW; echo
+PW=""
+if [ -n "$FPGA_HOST" ]; then   # remote: the ssh login password. Local (blank IP): no login, so nothing to ask here.
+	while [ -z "$PW" ]; do
+		read -r -s -p "  ssh login password for $FPGA_HOST: " PW || die "input closed"; echo
+		[ -n "$PW" ] || echo "  the password cannot be empty"
+	done
+fi
 
 KEEP=0
 trap '[ "$KEEP" = 1 ] || do_stop' EXIT
@@ -115,10 +121,40 @@ if [ -n "$FPGA_HOST" ]; then
 	say "ssh connection up (reused by every pane and window, no more password prompts)"
 fi
 
-# sudo askpass on the FPGA PC: password sits in RAM, mode 700, deleted by the exit
-target_in "umask 077; mkdir -p $RDIR; cat > $RDIR/pw" <<<"$PW"
-target_sh "umask 077; printf '#!/bin/sh\ncat $RDIR/pw\n' > $RDIR/askpass; chmod 700 $RDIR/askpass"
-unset PW
+# ---- sudo: asked only when the FPGA PC really needs a password, verified before anything starts ----
+HAVE_ASKPASS=0; SUDO_STATE=""
+sudo_ok()         { printf '%s\n' "$1" | target_in "sudo -S -k -p '' true" >/dev/null 2>&1; }
+install_askpass() {  # the password sits in RAM on the FPGA PC (mode 700) and is deleted by the exit
+	target_in "umask 077; mkdir -p $RDIR; cat > $RDIR/pw" <<<"$1"
+	target_sh "umask 077; printf '#!/bin/sh\ncat $RDIR/pw\n' > $RDIR/askpass; chmod 700 $RDIR/askpass"
+	HAVE_ASKPASS=1
+}
+setup_sudo() {
+	local who=${FPGA_HOST:-"$USER on this PC"} a spw tries=0
+	target_sh "umask 077; mkdir -p $RDIR"
+	if target_sh "sudo -k -n true" >/dev/null 2>&1; then   # -k: a cached ticket would not carry over to the other terminals
+		SUDO_STATE="passwordless"; say "sudo needs no password on the FPGA PC"; return 0
+	fi
+	if [ -n "$PW" ]; then
+		read -r -p "  sudo needs a password. Same as the login password? [Y/n] " a || die "input closed"
+		if [[ ! $a =~ ^[Nn] ]]; then
+			if sudo_ok "$PW"; then install_askpass "$PW"; SUDO_STATE="password verified"; return 0; fi
+			echo "  sudo did not accept the login password"
+		fi
+	else
+		say "sudo needs a password on this PC"
+	fi
+	while [ "$tries" -lt 3 ]; do
+		read -r -s -p "  sudo password for $who: " spw || die "input closed"; echo
+		[ -n "$spw" ] || { echo "  the password cannot be empty"; continue; }
+		tries=$((tries + 1))
+		if sudo_ok "$spw"; then install_askpass "$spw"; SUDO_STATE="password verified"; return 0; fi
+		echo "  sudo did not accept that password ($tries/3)"
+	done
+	die "sudo did not accept the password - nothing was started"
+}
+setup_sudo
+unset PW spw
 
 # ---- 2. find the tools on the FPGA PC (asks only for what it cannot resolve), then the PASS/FAIL table ----
 resolve_paths fpga
@@ -132,16 +168,21 @@ RLOG=$REMOTE_LOGS/$(basename "$SD")
 echo "$RLOG" > "$RSTATE"
 target_sh "mkdir -p '$RLOG'"
 status "$SD" "SESSION: start ($([ -n "$FPGA_HOST" ] && echo remote || echo local))"
+status "$SD" "SUDO: $SUDO_STATE"
 say "logs: $SD"
 
 # ---- 4. rc files on the FPGA PC (load ~/.bashrc aliases, make sudo use the askpass) ----
 ENV_LINE=":"; has_val FPGA_ENV_SCRIPT && ENV_LINE="[ -f '$FPGA_ENV_SCRIPT' ] && . '$FPGA_ENV_SCRIPT'"
+SUDO_RC=":"; ASKPASS_ENV=""; SUDO_A=""   # with a stored password sudo runs as 'sudo -A'; if sudo is passwordless plain sudo is used
+if [ "$HAVE_ASKPASS" = 1 ]; then
+	SUDO_RC="export SUDO_ASKPASS=$RDIR/askpass"$'\n''sudo() { command sudo -A "$@"; }'
+	ASKPASS_ENV="SUDO_ASKPASS=$RDIR/askpass "; SUDO_A="-A"
+fi
 mkrc() {  # mkrc <name> <commands>
 	target_in "cat > $RDIR/$1.rc" <<EOF
 [ -f ~/.bashrc ] && . ~/.bashrc
 shopt -s expand_aliases
-export SUDO_ASKPASS=$RDIR/askpass
-sudo() { command sudo -A "\$@"; }
+${SUDO_RC}
 ${ENV_LINE}
 $2
 EOF
@@ -187,7 +228,7 @@ touch "$SD/.ready"   # panes start only now, so the logs miss nothing
 
 # ---- 7. the two gtkterm GUI windows (port and baud are set by hand in each window) ----
 launch_gtkterm() {  # launch_gtkterm <name>
-	local cmd="echo \$\$ > $RDIR/gt_$1.pid; SUDO_ASKPASS=$RDIR/askpass exec sudo -A -E gtkterm"
+	local cmd="echo \$\$ > $RDIR/gt_$1.pid; ${ASKPASS_ENV}exec sudo $SUDO_A -E gtkterm"
 	if use_ssh; then ssh "${SSH_OPTS[@]}" -X "$(ssh_host)" "$cmd" > "$SD/gtkterm_$1.out" 2>&1 </dev/null &
 	else bash -c "$cmd" > "$SD/gtkterm_$1.out" 2>&1 </dev/null &
 	fi
@@ -198,10 +239,15 @@ launch_gtkterm uart0
 launch_gtkterm uart1
 
 ( for p in 3333 3334; do
+	up=0
 	for _ in $(seq 120); do
-		target_sh "ss -ltn | grep -q ':$p '" && { status "$SD" "OPENOCD: GDB port $p up"; break; }
+		target_sh "ss -ltn | grep -q ':$p '" && { status "$SD" "OPENOCD: GDB port $p up"; up=1; break; }
 		sleep 2
 	done
+	if [ $up = 0 ]; then
+		status "$SD" "OPENOCD: port $p not up after 240 s - see openocd.log (sudo, JTAG cable or config?)"
+		tmux display-message -d 15000 -t "$SESSION" "OpenOCD did not start (port $p) - see the OpenOCD pane / openocd.log" 2>/dev/null
+	fi
   done ) >/dev/null 2>&1 &
 disown
 

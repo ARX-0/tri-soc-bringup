@@ -17,6 +17,7 @@ Paths are **found for you**: the script searches PATH, what your shell shorthand
 ## FPGA mode
 Asked every run: **log folder**, **user@ip** (blank = this PC) and **password**. Only the last log folder is remembered; the IP and password never touch disk. The FPGA tools are searched on the FPGA PC right after login.
 
+- **sudo**: asked only if the FPGA PC needs a password (a passwordless sudo is detected and nothing is asked). The password is checked before anything starts, so OpenOCD never stalls on a prompt. With a blank IP there is no login password at all.
 - **tmux window**: OpenOCD on top, GDB cpu0 (:3333) | GDB cpu1 (:3334) below.
 - **Two gtkterm windows** (UART0, UART1): set port and baud yourself.
 - **Save the UART output before exiting**: in each gtkterm, *File > Save raw file* (or *Log > To file*) to the path the script prints (`.../uart0.log`, `.../uart1.log` on the FPGA PC).
