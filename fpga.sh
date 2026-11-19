@@ -14,22 +14,8 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 load_conf
 
 SELF=$(readlink -f "$0")
-SESSION=fpga_bringup
-SOCK=/tmp/bringup-fpga-$USER.sock       # ssh master socket
-STATE=/tmp/bringup-fpga-$USER.state     # session folder of the current run (written by new_session)
-RSTATE=/tmp/bringup-fpga-$USER.rlog     # log folder on the FPGA PC for the current run
-LOCKF=/tmp/bringup-fpga-$USER.lock      # only one stop runs at a time
-RDIR=/dev/shm/bringup-fpga              # on the FPGA PC: sudo askpass + rc files, RAM only, removed on exit
-REMOTE_LOGS=/tmp/bringup-fpga-logs      # on the FPGA PC: gtkterm saves + GDB transcripts go here, copied back at exit
-SSH_OPTS=(-o ControlPath="$SOCK" -o StrictHostKeyChecking=accept-new)
-FPGA_HOST=""                            # asked below, blank = this PC
+. "$HERE/fpga_common.sh"
 
-# ---- run something on the FPGA PC (over the ssh master, or here when no IP was given) ----
-use_ssh()   { [ -n "$FPGA_HOST" ] || [ -S "$SOCK" ]; }     # a live socket also lets 'fpga.sh stop' reach the FPGA PC
-ssh_host()  { echo "${FPGA_HOST:-bringup-target}"; }      # host name is ignored when the control socket is used
-target_sh() { if use_ssh; then ssh "${SSH_OPTS[@]}" "$(ssh_host)" "$1" </dev/null; else bash -c "$1" </dev/null; fi; }
-target_x()  { if use_ssh; then ssh "${SSH_OPTS[@]}" -X "$(ssh_host)" "$1" </dev/null; else bash -c "$1" </dev/null; fi; }   # with X forwarding
-target_in() { if use_ssh; then ssh "${SSH_OPTS[@]}" "$(ssh_host)" "$1"; else bash -c "$1"; fi; }                         # reads stdin
 pane_cmd()  {  # command line that opens an interactive shell on the FPGA PC using rc file $1
 	local rc="bash --rcfile $RDIR/$1.rc -i"
 	if [ -n "$FPGA_HOST" ]; then echo "ssh ${SSH_OPTS[*]} -X -t $FPGA_HOST $rc"; else echo "$rc"; fi
@@ -43,36 +29,51 @@ collect_logs() {  # collect_logs <session-folder> <log-folder-on-FPGA-PC>
 		target_sh "cat '$RLOG/$n.log' 2>/dev/null" > "$dest.part" 2>/dev/null && [ -s "$dest.part" ] && mv -f "$dest.part" "$dest"
 		rm -f "$dest.part"
 	done
-	{
-		for n in uart0 uart1; do
-			echo "==== ${n^^} ===="
-			if [ -s "$SD/$n.log" ]; then cat "$SD/$n.log"; else echo "(nothing saved)"; fi
-			echo
+	if [ -d "$SD/sanity" ]; then                               # safety net: the raw sanity captures, before the remote folder is deleted
+		for n in 0 1; do
+			[ -s "$SD/sanity/uart${n}_full.log" ] && continue
+			target_sh "cat '$RLOG/sanity/cap$n.cap' 2>/dev/null" | tr -d '\r\000' > "$SD/sanity/uart${n}_full.log.part" 2>/dev/null
+			if [ -s "$SD/sanity/uart${n}_full.log.part" ]; then mv -f "$SD/sanity/uart${n}_full.log.part" "$SD/sanity/uart${n}_full.log"; else rm -f "$SD/sanity/uart${n}_full.log.part"; fi
 		done
-	} > "$SD/uart_all.log"
+	fi
+	for n in uart0 uart1; do                                   # sanity mode: its UART captures are the session's UART logs
+		[ -s "$SD/$n.log" ] || [ ! -s "$SD/sanity/${n}_full.log" ] || mv -f "$SD/sanity/${n}_full.log" "$SD/$n.log"
+	done
+	if [ -f "$SD/.single_uart" ] && [ -s "$SD/uart0.log" ] && [ ! -s "$SD/uart1.log" ]; then   # one shared UART: both cores in one log
+		cp -f "$SD/uart0.log" "$SD/uart1.log"
+	fi
 	{
 		echo "Session : $SD"
 		echo "Stopped : $(date '+%F %T')"
 		echo
-		for f in status.log openocd.log gdb_cpu0.log gdb_cpu1.log gdb_cpu0_clean.log gdb_cpu1_clean.log uart0.log uart1.log uart_all.log; do
-			if [ -s "$SD/$f" ]; then printf '  %-20s %s bytes\n' "$f" "$(stat -c %s "$SD/$f")"; else printf '  %-20s MISSING\n' "$f"; fi
+		for f in status.log openocd.log gdb_cpu0.log gdb_cpu1.log gdb_cpu0_clean.log gdb_cpu1_clean.log uart0.log uart1.log $([ -d "$SD/sanity" ] && echo sanity/report.txt); do
+			if [ -s "$SD/$f" ]; then printf '  %-20s %s bytes%s\n' "$f" "$(stat -c %s "$SD/$f")" "$([ "$f" = uart1.log ] && [ -f "$SD/.single_uart" ] && echo '  (same UART as uart0.log - single-UART bitstream)')"
+			else printf '  %-20s MISSING\n' "$f"; fi
 		done
 		for n in uart0 uart1; do
-			[ -s "$SD/$n.log" ] || { echo; echo "WARNING: $n.log not saved. In its gtkterm window use File > Save raw file and save to: $RLOG/$n.log"; }
+			[ -s "$SD/$n.log" ] || { echo; echo "WARNING: nothing recorded for $n.log (no output, or the logging relay was not running; manual gtkterm save path was $RLOG/$n.log)"; }
 		done
 	} > "$SD/SUMMARY.txt"
 }
 
-uart_saved() {  # uart_saved <log-folder-on-FPGA-PC>: true when both gtkterm logs exist and are not empty
-	target_sh "[ -s '$1/uart0.log' ] && [ -s '$1/uart1.log' ]"
+uart_saved() {  # uart_saved <log-folder-on-FPGA-PC>: true when the gtkterm log(s) exist and are not empty (one with a shared UART)
+	if [ -f "$SD/.single_uart" ]; then target_sh "[ -s '$1/uart0.log' ]"; else target_sh "[ -s '$1/uart0.log' ] && [ -s '$1/uart1.log' ]"; fi
 }
 
 # ---- the single full exit ----
 stop_body() {
 	local SD RLOG
+	: > "$STOPPING"                                                          # tells a running sanity.sh not to reopen gtkterm
 	SD=$(cat "$STATE" 2>/dev/null); RLOG=$(cat "$RSTATE" 2>/dev/null)
+	if [ -d "$SD" ] && [ -f "$SD/.test_running" ]; then                     # 0. a sanity test is running: let it judge and save first
+		: > "$SD/.stop_req"; say "a sanity test is running - waiting for its verdict and UART log (up to 30 s) ..."
+		for _ in $(seq 30); do [ -f "$SD/.judged" ] && break; sleep 1; done
+		[ -f "$SD/.judged" ] && say "verdict recorded in sanity/report.txt" || say "no verdict after 30 s - saving the raw UART capture instead"
+	fi
 	[ -d "$SD" ] && [ -n "$RLOG" ] && collect_logs "$SD" "$RLOG"           # 1. logs first, while gtkterm and ssh are still alive
-	target_sh "for f in $RDIR/gt_*.pid; do [ -f \"\$f\" ] && kill \$(cat \"\$f\") 2>/dev/null; done; true" 2>/dev/null   # 2. gtkterm windows of this tool
+	target_sh "for f in $RDIR/gt_*.pid $RDIR/cap_*.pid $RDIR/relay_*.pid; do [ -f \"\$f\" ] && kill \$(cat \"\$f\") 2>/dev/null; rm -f \"\$f\"; done; true" 2>/dev/null   # 2. gtkterm windows + sanity captures of this tool
+	case $RLOG in "$REMOTE_LOGS"/?*) target_sh "rm -rf '$RLOG'" 2>/dev/null ;; esac   # 2b. nothing of this run stays on the FPGA PC
+	[ -d "$SD" ] && rm -f "$SD/gtkterm_uart0.out" "$SD/gtkterm_uart1.out" "$SD/.ready" "$SD/.stop_req" "$SD/.judged" "$SD/.test_running"   # not needed after the run
 	tmux unbind-key -T prefix Q 2>/dev/null
 	tmux kill-session -t "$SESSION" 2>/dev/null && say "tmux session stopped (OpenOCD and both GDBs closed)"   # 3.
 	[ -d "$SD" ] && status "$SD" "SESSION: stopped"
@@ -80,22 +81,36 @@ stop_body() {
 		target_sh "rm -rf $RDIR" 2>/dev/null
 		ssh -o ControlPath="$SOCK" -O exit bringup-target 2>/dev/null
 	fi
-	rm -rf "$RDIR" "$STATE" "$RSTATE" 2>/dev/null
+	rm -rf "$RDIR" "$STATE" "$RSTATE" "$PANES" 2>/dev/null
 	if [ -d "$SD" ]; then echo; say "session folder: $SD"; sed 's/^/    /' "$SD/SUMMARY.txt" 2>/dev/null; fi
+	rm -f "$STOPPING"
 	return 0
 }
 do_stop()       { ( flock -n 9 || exit 0; stop_body ) 9>"$LOCKF"; }      # a second stop while one runs does nothing
 wait_stop_done(){ ( flock -w 120 9 ) 9>"$LOCKF"; }                      # wait for a running stop (e.g. from the Ctrl-b Q hotkey)
 
 [ "${1:-}" = stop ] && { do_stop; exit 0; }
-CHECK_ONLY=0; [ "${1:-}" = --check ] && CHECK_ONLY=1
+CHECK_ONLY=0; SANITY_MODE=0
+case "${1:-}" in --check) CHECK_ONLY=1 ;; --sanity) SANITY_MODE=1 ;; esac
 tmux has-session -t "$SESSION" 2>/dev/null && die "session '$SESSION' already running: tmux attach -t $SESSION   (or: $0 stop)"
 command -v tmux >/dev/null || die "tmux not found: sudo apt install tmux"
-rm -f "$STATE" "$RSTATE"      # leftovers of a crashed run must not be mistaken for this one
+rm -f "$STATE" "$RSTATE" "$PANES" "$STOPPING"      # leftovers of a crashed run must not be mistaken for this one
 
-# ---- 1. log folder, IP, password (every run) ----
+# ---- 1. profile (log folder, UART ports), IP, password (IP and password every run) ----
 echo
-ask_log_root
+# shellcheck source=profiles.sh
+. "$HERE/profiles.sh"
+if [ "$CHECK_ONLY" = 0 ]; then
+	pick_profile
+	if [ -n "$LOG_ROOT" ] && mkdir -p "$LOG_ROOT" 2>/dev/null && [ -w "$LOG_ROOT" ]; then
+		LAST_LOG_ROOT=$LOG_ROOT; save_conf; derive; say "log folder: $LOG_ROOT"
+	else
+		ask_log_root
+		profile_load "$PROFILE"; LOG_ROOT=$LAST_LOG_ROOT; profile_save "$PROFILE"; derive
+	fi
+else
+	ask_log_root
+fi
 read -r -p "  FPGA PC as user@ip (blank = this PC): " FPGA_HOST
 if [ -n "$FPGA_HOST" ] && [[ $FPGA_HOST != *@* ]]; then
 	read -r -p "  user name on $FPGA_HOST: " u; FPGA_HOST=$u@$FPGA_HOST
@@ -167,7 +182,7 @@ SD=$(new_session "$FPGA_LOGS" fpga)
 RLOG=$REMOTE_LOGS/$(basename "$SD")
 echo "$RLOG" > "$RSTATE"
 target_sh "mkdir -p '$RLOG'"
-status "$SD" "SESSION: start ($([ -n "$FPGA_HOST" ] && echo remote || echo local))"
+status "$SD" "SESSION: start ($([ -n "$FPGA_HOST" ] && echo remote || echo local)$([ "$SANITY_MODE" = 1 ] && echo ", sanity mode, profile $(basename "$PROFILE" .mc)"))"
 status "$SD" "SUDO: $SUDO_STATE"
 say "logs: $SD"
 
@@ -178,6 +193,9 @@ if [ "$HAVE_ASKPASS" = 1 ]; then
 	SUDO_RC="export SUDO_ASKPASS=$RDIR/askpass"$'\n''sudo() { command sudo -A "$@"; }'
 	ASKPASS_ENV="SUDO_ASKPASS=$RDIR/askpass "; SUDO_A="-A"
 fi
+# stale OpenOCDs / relays / gtkterms (ours or anyone's) would hold the J-Link or answer on 3333 instead of ours
+clean_fpga_pc || die "the J-Link or a debug port is still in use on the FPGA PC (see above) - nothing was started"
+rm -f "$SD/.ocd_ok" "$SD/.ocd_fail"
 mkrc() {  # mkrc <name> <commands>
 	target_in "cat > $RDIR/$1.rc" <<EOF
 [ -f ~/.bashrc ] && . ~/.bashrc
@@ -222,43 +240,93 @@ G0=$(tmux split-window -v -l 70% -t "$OCD" -P -F '#{pane_id}' "$(pane_wrap "$SD"
 G1=$(tmux split-window -h -t "$G0" -P -F '#{pane_id}' "$(pane_wrap "$SD" "$(pane_cmd gdb1)")")
 tmux_look "$SESSION:status"
 label "$OCD" "OpenOCD"          colour58 openocd  "$SD"
-label "$G0"  "GDB cpu0 :3333"   colour17 gdb_cpu0 "$SD"
-label "$G1"  "GDB cpu1 :3334"   colour22 gdb_cpu1 "$SD"
+label "$G0"  "GDB I-Class :3333" colour17 gdb_cpu0 "$SD"
+label "$G1"  "GDB C-Class :3334" colour22 gdb_cpu1 "$SD"
 touch "$SD/.ready"   # panes start only now, so the logs miss nothing
+printf 'OCD=%q\nG0=%q\nG1=%q\nHAVE_ASKPASS=%q\n' "$OCD" "$G0" "$G1" "$HAVE_ASKPASS" > "$PANES"   # read by sanity.sh
 
 # ---- 7. the two gtkterm GUI windows (port and baud are set by hand in each window) ----
-launch_gtkterm() {  # launch_gtkterm <name>
-	local cmd="echo \$\$ > $RDIR/gt_$1.pid; ${ASKPASS_ENV}exec sudo $SUDO_A -E gtkterm"
-	if use_ssh; then ssh "${SSH_OPTS[@]}" -X "$(ssh_host)" "$cmd" > "$SD/gtkterm_$1.out" 2>&1 </dev/null &
-	else bash -c "$cmd" > "$SD/gtkterm_$1.out" 2>&1 </dev/null &
+MANUAL_UART=0
+if [ "$SANITY_MODE" = 0 ]; then                       # sanity mode reads the ports itself
+	SINGLE=0; { [ "${UART_MODE:-dual}" = single ] || { [ -n "$UART0" ] && [ "$UART0" = "$UART1" ]; }; } && SINGLE=1
+	if [ "$SINGLE" = 1 ]; then                        # one shared UART: one relay, one gtkterm (two readers would split the bytes)
+		: > "$SD/.single_uart"
+		if [ "${RELAY_OK:-0}" = 1 ] && [ -n "$UART0" ] && target_sh "[ -e '$UART0' ]"; then
+			start_relay uart0 "$UART0" "$BAUD" "$RLOG"
+			for _ in $(seq 10); do target_sh "[ -e '$RLOG/uart0.pty' ]" && break; sleep 0.5; done
+		fi
+		if target_sh "[ -e '$RLOG/uart0.pty' ]"; then
+			launch_gtkterm uart0 "$RLOG/uart0.pty" "$BAUD"
+			status "$SD" "UART: one shared UART $UART0 @ $BAUD (I-Class + C-Class), logged automatically as uart0.log"
+		else
+			MANUAL_UART=1; launch_gtkterm uart0
+			status "$SD" "UART: one shared UART, no logging relay - save the gtkterm output by hand"
+		fi
+	elif [ "${RELAY_OK:-0}" = 1 ] && [ -n "$UART0" ] && [ -n "$UART1" ] && target_sh "[ -e '$UART0' ] && [ -e '$UART1' ]"; then
+		start_relay uart0 "$UART0" "$BAUD" "$RLOG"; start_relay uart1 "$UART1" "$BAUD" "$RLOG"
+		for _ in $(seq 10); do target_sh "[ -e '$RLOG/uart0.pty' ] && [ -e '$RLOG/uart1.pty' ]" && break; sleep 0.5; done
 	fi
-	disown
-	status "$SD" "GTKTERM: $1 window opened (set port/baud by hand)"
-}
-launch_gtkterm uart0
-launch_gtkterm uart1
+	if [ "$SINGLE" = 1 ]; then :
+	elif target_sh "[ -e '$RLOG/uart0.pty' ] && [ -e '$RLOG/uart1.pty' ]"; then
+		launch_gtkterm uart0 "$RLOG/uart0.pty" "$BAUD"; launch_gtkterm uart1 "$RLOG/uart1.pty" "$BAUD"
+		status "$SD" "UART: logged automatically - UART0 (I-Class) $UART0, UART1 (C-Class) $UART1 @ $BAUD"
+	else
+		MANUAL_UART=1; launch_gtkterm uart0; launch_gtkterm uart1
+		status "$SD" "UART: no logging relay (socat missing, ports not in the profile, or relay failed) - save gtkterm output by hand"
+	fi
+fi
 
-( for p in 3333 3334; do
-	up=0
-	for _ in $(seq 120); do
-		target_sh "ss -ltn | grep -q ':$p '" && { status "$SD" "OPENOCD: GDB port $p up"; up=1; break; }
-		sleep 2
-	done
-	if [ $up = 0 ]; then
-		status "$SD" "OPENOCD: port $p not up after 240 s - see openocd.log (sudo, JTAG cable or config?)"
-		tmux display-message -d 15000 -t "$SESSION" "OpenOCD did not start (port $p) - see the OpenOCD pane / openocd.log" 2>/dev/null
-	fi
-  done ) >/dev/null 2>&1 &
+# OpenOCD is "up" only when THIS session's OpenOCD says so in its own log, stays free of fatal errors for a settle time,
+# and is still running on the FPGA PC (a port that answers could be a stale server; "Listening" can come just before a crash)
+OCD_NAME=$(basename "${FPGA_OPENOCD_BIN:-openocd}")
+ocd_failed() {
+	status "$SD" "OPENOCD: failed - $1"; echo "$1" > "$SD/.ocd_fail"
+	tmux display-message -d 20000 -t "$SESSION" "OpenOCD failed: $1" 2>/dev/null
+}
+( v=WAIT
+  for _ in $(seq 120); do
+	v=$(ocd_verdict "$SD/openocd.log")
+	case $v in FAIL:*) ocd_failed "${v#FAIL:}"; exit 0 ;; UP) break ;; esac
+	sleep 2
+  done
+  [ "$v" = UP ] || { ocd_failed "GDB ports not up after 240 s - see openocd.log (sudo, JTAG cable or config?)"; exit 0; }
+  sleep 3                                                     # settle: a crash right after "Listening" shows up here
+  v=$(ocd_verdict "$SD/openocd.log")
+  case $v in FAIL:*) ocd_failed "${v#FAIL:}"; exit 0 ;; esac
+  target_sh "pgrep -f '$OCD_NAME -f' >/dev/null" || { ocd_failed "OpenOCD exited right after starting - see openocd.log"; exit 0; }
+  status "$SD" "OPENOCD: GDB port 3333 up"; status "$SD" "OPENOCD: GDB port 3334 up"
+  : > "$SD/.ocd_ok"
+) >/dev/null 2>&1 &
 disown
 
-echo
-echo "  primary window : OpenOCD (top), GDB cpu0 | cpu1 (bottom); UART0 / UART1 are the two gtkterm windows"
-echo "  SAVE THE UART OUTPUT before you exit: in each gtkterm window, File > Save raw file (or Log > To file), save to"
-echo "      UART0 -> $RLOG/uart0.log"
-echo "      UART1 -> $RLOG/uart1.log"
-echo "  (that folder is on the FPGA PC; the exit copies both into $SD and builds uart_all.log + SUMMARY.txt)"
-echo "  EXIT everything : Ctrl-b Q inside tmux,  or  Ctrl-b d and type  quit  here,  or  $0 stop"
-echo
+if [ "$SANITY_MODE" = 1 ]; then
+	echo
+	echo "  sanity mode: window 'sanity' = test menu + UART0 (I-Class) / UART1 (C-Class); window 'status' = OpenOCD + both GDBs"
+	echo "  EXIT everything: x in the sanity menu (or Ctrl-b Q, or $0 stop)"
+	echo
+	trap : INT                                          # Ctrl-C at the sanity questions ends only that step, not the session
+	if ! bash "$HERE/sanity.sh" --session "$PROFILE"; then
+		why=$(grep 'SANITY: could not start' "$SD/status.log" 2>/dev/null | tail -n 1 | sed 's/.*could not start - //')
+		echo; say "the sanity menu did not start${why:+: $why}"
+		say "OpenOCD and both GDBs are still running - fix the cause and run ./sanity.sh, or close with Ctrl-b Q / $0 stop"
+		read -r -p "  press Enter to continue " _ || true
+	fi
+	trap - INT
+else
+	echo
+	echo "  primary window : OpenOCD (top), GDB I-Class :3333 | GDB C-Class :3334 (bottom); UART0 (I-Class) / UART1 (C-Class) are the two gtkterm windows"
+	if [ "$MANUAL_UART" = 1 ]; then
+		echo "  SAVE THE UART OUTPUT before you exit: in each gtkterm window, File > Save raw file (or Log > To file), save to"
+		echo "      UART0 (I-Class) -> $RLOG/uart0.log"
+		echo "      UART1 (C-Class) -> $RLOG/uart1.log"
+		echo "  (that folder is on the FPGA PC; the exit copies both into $SD, writes SUMMARY.txt and clears that folder)"
+	else
+		echo "  UART output is logged automatically (gtkterm opens on the logging relays, port and baud preset);"
+		echo "  the exit saves it as uart0.log (I-Class) and uart1.log (C-Class) in $SD"
+	fi
+	echo "  EXIT everything : Ctrl-b Q inside tmux,  or  Ctrl-b d and type  quit  here,  or  $0 stop"
+	echo
+fi
 
 # ---- 8. attach; a prompt takes over while detached ----
 session_loop() {
@@ -273,7 +341,7 @@ session_loop() {
 			read -e -r -p "bringup> " cmd || return 0                      # terminal closed: leave it running
 			case $cmd in
 				quit|q)
-					if ! uart_saved "$RLOG"; then
+					if [ "$MANUAL_UART" = 1 ] && ! uart_saved "$RLOG"; then
 						read -r -p "  gtkterm UART log(s) not saved yet in $RLOG. Stop anyway? [y/N] " cmd
 						[[ $cmd =~ ^[Yy] ]] || continue
 					fi

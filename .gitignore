@@ -5,3 +5,13 @@ bringup_logs/
 *.log
 *.part
 .mcp.json
+# confidential test pack and its local definitions - never commit
+tst_export_vcu_118/
+sanity.tests
+sanity.conf
+sanity_runs/
+*.shakti
+sanity.uart
+profiles/
+# per-bitstream test lists (name the confidential test binaries)
+sanity_*.tests

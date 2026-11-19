@@ -23,9 +23,10 @@ load_conf
 
 echo
 echo "  Tri-SoC bring-up"
-echo "    1) FPGA emulation"
-echo "    2) SIM (simulation)"
-read -r -p "  choose [1/2]: " choice
+echo "    1) FPGA debug session  (OpenOCD, GDB I-Class :3333 / C-Class :3334, two gtkterm windows)"
+echo "    2) FPGA sanity tests   (same, without gtkterm; test menu, Exit closes everything)"
+echo "    3) SIM (simulation)"
+read -r -p "  choose [1/2/3]: " choice
 
 case "$choice" in
 	1)
@@ -33,6 +34,9 @@ case "$choice" in
 		exec bash "$HERE/fpga.sh" $([ "$CHECK_ONLY" = 1 ] && echo --check)
 		;;
 	2)
+		exec bash "$HERE/fpga.sh" $([ "$CHECK_ONLY" = 1 ] && echo --check || echo --sanity)
+		;;
+	3)
 		resolve_paths sim
 		check_group sim 1 || exit 1
 		[ "$CHECK_ONLY" = 1 ] && exit 0

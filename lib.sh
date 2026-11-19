@@ -3,7 +3,7 @@
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONF="$HERE/bringup.conf"
-KEEP_SESSIONS=0          # 0 = keep every dated log folder; N>0 = keep the newest N (only YYYYmmdd-HHMMSS folders are pruned)
+KEEP_SESSIONS=30         # dated session folders kept per mode (fpga/sim), oldest deleted at the next run; 0 = keep all. Edit freely.
 
 # ---------------------------------------------------------------------------
 # 1. PATH TABLE - everything machine specific. Nothing is typed in blindly: each value is
@@ -232,8 +232,9 @@ pick_path() {  # pick_path <table entry> <n> <total>: find, list, let the user c
 	local entry=$1 pos=$2 total=$3 name desc spec kind mode opt w=local where_txt="this PC"
 	local type main hint="" ali="" extra="" cfgref="" hroot="" roots script out line n i ans val v
 	local pref="" order idx k1 k2 np=() nd=() ns=()
+	ALIAS_DEF=""; ALIAS_DIRS=""; ALIAS_FILE=""; ALIAS_MOUNT=""
 	IFS='|' read -r name desc spec kind mode opt <<<"$entry"
-	[ "$mode" = fpga ] && { w=target; where_txt="the FPGA PC"; }
+	[[ $mode == fpga || $mode == sanity ]] && { w=target; where_txt="the FPGA PC"; }
 	type=${spec%%:*}; main=${spec#*:}
 	[[ $main == *+* ]] && { hint=${main#*+}; main=${main%%+*}; }
 	[[ $type == exe && $main == *@* ]] && { ali=${main#*@}; main=${main%@*}; }
@@ -308,7 +309,7 @@ pick_path() {  # pick_path <table entry> <n> <total>: find, list, let the user c
 		read -e -r -p "  choose [$([ "$n" -gt 0 ] && echo 1 || echo o)]: " ans || die "input closed while choosing $name"
 		[ -z "$ans" ] && ans=$([ "$n" -gt 0 ] && echo 1 || echo o)
 		case $ans in
-			[0-9]*) if [ "$ans" -ge 1 ] && [ "$ans" -le "$n" ]; then val=${CP[ans-1]}; else echo "  no option $ans"; continue; fi ;;
+			[0-9]*) if [[ $ans =~ ^[0-9]+$ ]] && [ "$((10#$ans))" -ge 1 ] && [ "$((10#$ans))" -le "$n" ]; then val=${CP[10#$ans-1]}; else echo "  no option $ans"; continue; fi ;;
 			/*|\~*) val=$ans ;;
 			o|O)    read -e -r -p "  $([ "$kind" = mountcmd ] && echo command || echo path) (blank = back): " val || die "input closed while choosing $name"
 			        [ -n "$val" ] || continue ;;
@@ -324,7 +325,7 @@ pick_path() {  # pick_path <table entry> <n> <total>: find, list, let the user c
 
 resolve_paths() {  # resolve_paths fpga|sim: keep saved values that still pass; find + list + pick the rest
 	local mode=$1 w=local entry name desc spec kind emode opt total=0 pos=0 changed=0 val
-	[ "$mode" = fpga ] && w=target
+	[[ $mode == fpga || $mode == sanity ]] && w=target
 	for entry in "${PATH_TABLE[@]}"; do IFS='|' read -r name desc spec kind emode opt <<<"$entry"; [ "$emode" = "$mode" ] && total=$((total + 1)); done
 	for entry in "${PATH_TABLE[@]}"; do
 		IFS='|' read -r name desc spec kind emode opt <<<"$entry"
@@ -357,6 +358,8 @@ check_tools_fpga() {
 	local bad=0 p
 	p=$(command -v tmux) && _res PASS tmux "$p" || { _res FAIL tmux "install: sudo apt install tmux"; bad=1; }
 	target_sh 'command -v gtkterm >/dev/null' && _res PASS gtkterm "on FPGA PC" || { _res FAIL gtkterm "on FPGA PC: sudo apt install gtkterm"; bad=1; }
+	if target_sh 'command -v socat >/dev/null'; then RELAY_OK=1; _res PASS socat "UART logs are recorded automatically in debug mode"
+	else RELAY_OK=0; _res SKIP socat "not installed on the FPGA PC - debug-mode UART logs must be saved by hand (sudo apt install socat)"; fi
 	if [ -n "$(target_x 'echo $DISPLAY')" ]; then _res PASS display "X window forwarding works"
 	else _res FAIL display "no X display (ssh -X needs xauth on the FPGA PC, and a desktop session here)"; bad=1; fi
 	return $bad
@@ -371,7 +374,7 @@ check_group() {
 		for entry in "${PATH_TABLE[@]}"; do
 			IFS='|' read -r name desc spec kind emode opt <<<"$entry"
 			[ "$emode" = "$mode" ] || continue
-			w=local; [ "$emode" = fpga ] && w=target
+			w=local; [[ $emode == fpga || $emode == sanity ]] && w=target
 			check_one "$name" "$kind" "${!name}" "$w" "$opt" || fails+=("$entry")
 		done
 		if [ "$mode" = sim ]; then check_tools_sim || extra=1; else check_tools_fpga || extra=1; fi
@@ -395,6 +398,9 @@ new_session() {  # new_session <root> <fpga|sim> -> prints the new dated folder;
 		find "$1" -mindepth 1 -maxdepth 1 -type d -name '20[0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]' -printf '%T@ %p\n' \
 			| sort -rn | tail -n +"$KEEP_SESSIONS" | cut -d' ' -f2- | while read -r old; do rm -rf -- "$old"; done
 	fi
+	# loose files left by the very first script version (only this exact naming) in the log folder above
+	find "$(dirname "$1")" -maxdepth 1 -type f -regextype posix-extended \
+		-regex '.*/(gdb_cpu[01]|openocd|uart[12])_[0-9]{8}_[0-9]{6}\.log' -delete 2>/dev/null
 	local d; d=$1/$(date +%Y%m%d-%H%M%S)
 	mkdir -p "$d" && ln -sfn "$d" "$1/latest"
 	echo "$d" > "/tmp/bringup-$2-$USER.state"
