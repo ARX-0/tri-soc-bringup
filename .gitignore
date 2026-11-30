@@ -15,3 +15,6 @@ sanity.uart
 profiles/
 # per-bitstream test lists (name the confidential test binaries)
 sanity_*.tests
+# per-profile ssh/sudo login (passwords) - never commit
+.config/
+*.env

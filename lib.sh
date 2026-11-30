@@ -73,7 +73,7 @@ free_gb() { df --output=avail -BG "$HOME" | tail -1 | tr -dc 0-9; }
 load_conf() {
 	local entry name
 	for entry in "${PATH_TABLE[@]}"; do IFS='|' read -r name _ <<<"$entry"; printf -v "$name" '%s' ""; done
-	LOG_ROOT=""; LAST_LOG_ROOT=""
+	LOG_ROOT=""; LAST_LOG_ROOT=""; AUTO_START=""; AUTO_WAIT=2
 	# shellcheck disable=SC1090
 	[ -f "$CONF" ] && . "$CONF"
 	LAST_LOG_ROOT=${LAST_LOG_ROOT:-$LOG_ROOT}   # an old saved LOG_ROOT only serves as the default answer
@@ -93,6 +93,7 @@ save_conf() {
 			printf '%s=%q\n' "$name" "${!name}"
 		done
 		printf '# last log folder, offered as the default at the next run (the folder is asked every run)\nLAST_LOG_ROOT=%q\n' "$LAST_LOG_ROOT"
+		printf '# start without questions: <menu choice>:<profile>, e.g. 1:default (empty = show the menu); AUTO_WAIT = seconds to press a key for the menu\nAUTO_START=%q\nAUTO_WAIT=%q\n' "$AUTO_START" "$AUTO_WAIT"
 		echo
 		echo "# ---- DERIVED (recomputed on every run, do not edit) ----"
 		for name in BIN_DIR SIM_OUT SDK_EXAMPLES VCD FPGA_OPENOCD_DIR FPGA_OPENOCD_CMD SIM_TOOLS_PATH; do
@@ -358,8 +359,6 @@ check_tools_fpga() {
 	local bad=0 p
 	p=$(command -v tmux) && _res PASS tmux "$p" || { _res FAIL tmux "install: sudo apt install tmux"; bad=1; }
 	target_sh 'command -v gtkterm >/dev/null' && _res PASS gtkterm "on FPGA PC" || { _res FAIL gtkterm "on FPGA PC: sudo apt install gtkterm"; bad=1; }
-	if target_sh 'command -v socat >/dev/null'; then RELAY_OK=1; _res PASS socat "UART logs are recorded automatically in debug mode"
-	else RELAY_OK=0; _res SKIP socat "not installed on the FPGA PC - debug-mode UART logs must be saved by hand (sudo apt install socat)"; fi
 	if [ -n "$(target_x 'echo $DISPLAY')" ]; then _res PASS display "X window forwarding works"
 	else _res FAIL display "no X display (ssh -X needs xauth on the FPGA PC, and a desktop session here)"; bad=1; fi
 	return $bad

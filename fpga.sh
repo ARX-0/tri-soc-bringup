@@ -6,7 +6,8 @@
 #   fpga.sh --check   login + path check only
 #   fpga.sh stop      full exit: collect logs, close gtkterm, OpenOCD, GDB, tmux and the ssh connection
 # Exit while running: Ctrl-b Q inside tmux, or Ctrl-b d and then type quit.
-# The log folder, the IP and the password are asked every run. The IP and password are never saved.
+# The log folder, the IP and the password are asked every run, unless the chosen profile has a credentials file
+# (.config/credentials/<profile>.env in this folder, mode 600, git-ignored - see profiles.sh).
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib.sh
@@ -73,7 +74,7 @@ stop_body() {
 	[ -d "$SD" ] && [ -n "$RLOG" ] && collect_logs "$SD" "$RLOG"           # 1. logs first, while gtkterm and ssh are still alive
 	target_sh "for f in $RDIR/gt_*.pid $RDIR/cap_*.pid $RDIR/relay_*.pid; do [ -f \"\$f\" ] && kill \$(cat \"\$f\") 2>/dev/null; rm -f \"\$f\"; done; true" 2>/dev/null   # 2. gtkterm windows + sanity captures of this tool
 	case $RLOG in "$REMOTE_LOGS"/?*) target_sh "rm -rf '$RLOG'" 2>/dev/null ;; esac   # 2b. nothing of this run stays on the FPGA PC
-	[ -d "$SD" ] && rm -f "$SD/gtkterm_uart0.out" "$SD/gtkterm_uart1.out" "$SD/.ready" "$SD/.stop_req" "$SD/.judged" "$SD/.test_running"   # not needed after the run
+	[ -d "$SD" ] && rm -f "$SD/.ready" "$SD/.stop_req" "$SD/.judged" "$SD/.test_running"   # not needed after the run
 	tmux unbind-key -T prefix Q 2>/dev/null
 	tmux kill-session -t "$SESSION" 2>/dev/null && say "tmux session stopped (OpenOCD and both GDBs closed)"   # 3.
 	[ -d "$SD" ] && status "$SD" "SESSION: stopped"
@@ -111,33 +112,51 @@ if [ "$CHECK_ONLY" = 0 ]; then
 else
 	ask_log_root
 fi
-read -r -p "  FPGA PC as user@ip (blank = this PC): " FPGA_HOST
-if [ -n "$FPGA_HOST" ] && [[ $FPGA_HOST != *@* ]]; then
-	read -r -p "  user name on $FPGA_HOST: " u; FPGA_HOST=$u@$FPGA_HOST
-fi
-PW=""
-if [ -n "$FPGA_HOST" ]; then   # remote: the ssh login password. Local (blank IP): no login, so nothing to ask here.
+ask_login_pw() {
+	PW=""
 	while [ -z "$PW" ]; do
 		read -r -s -p "  ssh login password for $FPGA_HOST: " PW || die "input closed"; echo
 		[ -n "$PW" ] || echo "  the password cannot be empty"
 	done
+}
+# login: from the profile's credentials file when there is one (see profiles.sh), else asked
+FROM_CRED=0; CRED_SUDO_PW=""; PW=""; LOGIN_TYPED=0
+CRED_F=""; [ "$CHECK_ONLY" = 0 ] && CRED_F=$(cred_file "$PROFILE")
+if [ -n "$CRED_F" ] && cred_load "$CRED_F"; then
+	FROM_CRED=1; FPGA_HOST=$CRED_HOST; PW=$CRED_PW
+	say "login from the credentials file of profile $(basename "$PROFILE" .mc): ${FPGA_HOST:-this PC}"
+	if [ -n "$FPGA_HOST" ] && [ -z "$PW" ]; then ask_login_pw; LOGIN_TYPED=1; fi
+else
+	read -r -p "  FPGA PC as user@ip (blank = this PC): " FPGA_HOST
+	if [ -n "$FPGA_HOST" ] && [[ $FPGA_HOST != *@* ]]; then
+		read -r -p "  user name on $FPGA_HOST: " u; FPGA_HOST=$u@$FPGA_HOST
+	fi
+	[ -n "$FPGA_HOST" ] && { ask_login_pw; LOGIN_TYPED=1; }   # remote: the ssh login password. Local (blank IP): no login.
 fi
 
 KEEP=0
 trap '[ "$KEEP" = 1 ] || do_stop' EXIT
 
+ssh_login() {  # opens the ssh master with $PW; the password goes to ssh through an askpass script, never on the command line
+	local ask rc
+	ask=$(mktemp); chmod 700 "$ask"
+	printf '#!/bin/sh\necho "$BRINGUP_PW"\n' > "$ask"
+	BRINGUP_PW="$PW" SSH_ASKPASS="$ask" SSH_ASKPASS_REQUIRE=force ssh -X -M -fN -o NumberOfPasswordPrompts=1 "${SSH_OPTS[@]}" "$FPGA_HOST"; rc=$?
+	rm -f "$ask"; return $rc
+}
 rm -f "$SOCK"
 if [ -n "$FPGA_HOST" ]; then
-	ASK=$(mktemp); chmod 700 "$ASK"
-	printf '#!/bin/sh\necho "$BRINGUP_PW"\n' > "$ASK"
-	BRINGUP_PW="$PW" SSH_ASKPASS="$ASK" SSH_ASKPASS_REQUIRE=force ssh -X -M -fN "${SSH_OPTS[@]}" "$FPGA_HOST" \
-		|| { rm -f "$ASK"; die "ssh login failed"; }
-	rm -f "$ASK"
+	if ! ssh_login; then
+		[ "$FROM_CRED" = 1 ] && [ "$LOGIN_TYPED" = 0 ] || die "ssh login failed"
+		echo "  ssh login with the stored password failed (changed password?) - type it once more"
+		ask_login_pw; LOGIN_TYPED=1
+		ssh_login || die "ssh login failed - fix or delete $CRED_F"
+	fi
 	say "ssh connection up (reused by every pane and window, no more password prompts)"
 fi
 
 # ---- sudo: asked only when the FPGA PC really needs a password, verified before anything starts ----
-HAVE_ASKPASS=0; SUDO_STATE=""
+HAVE_ASKPASS=0; SUDO_STATE=""; SUDO_PW_USED=""; SUDO_TYPED=0
 sudo_ok()         { printf '%s\n' "$1" | target_in "sudo -S -k -p '' true" >/dev/null 2>&1; }
 install_askpass() {  # the password sits in RAM on the FPGA PC (mode 700) and is deleted by the exit
 	target_in "umask 077; mkdir -p $RDIR; cat > $RDIR/pw" <<<"$1"
@@ -150,10 +169,16 @@ setup_sudo() {
 	if target_sh "sudo -k -n true" >/dev/null 2>&1; then   # -k: a cached ticket would not carry over to the other terminals
 		SUDO_STATE="passwordless"; say "sudo needs no password on the FPGA PC"; return 0
 	fi
-	if [ -n "$PW" ]; then
+	if [ "$FROM_CRED" = 1 ]; then                           # stored: no questions while the stored values work
+		for spw in "$CRED_SUDO_PW" "$PW"; do
+			[ -n "$spw" ] || continue
+			if sudo_ok "$spw"; then install_askpass "$spw"; SUDO_PW_USED=$spw; SUDO_STATE="password verified (credentials file)"; return 0; fi
+		done
+		[ -n "$CRED_SUDO_PW$PW" ] && echo "  sudo did not accept the stored password"
+	elif [ -n "$PW" ]; then
 		read -r -p "  sudo needs a password. Same as the login password? [Y/n] " a || die "input closed"
 		if [[ ! $a =~ ^[Nn] ]]; then
-			if sudo_ok "$PW"; then install_askpass "$PW"; SUDO_STATE="password verified"; return 0; fi
+			if sudo_ok "$PW"; then install_askpass "$PW"; SUDO_PW_USED=$PW; SUDO_STATE="password verified"; return 0; fi
 			echo "  sudo did not accept the login password"
 		fi
 	else
@@ -163,18 +188,52 @@ setup_sudo() {
 		read -r -s -p "  sudo password for $who: " spw || die "input closed"; echo
 		[ -n "$spw" ] || { echo "  the password cannot be empty"; continue; }
 		tries=$((tries + 1))
-		if sudo_ok "$spw"; then install_askpass "$spw"; SUDO_STATE="password verified"; return 0; fi
+		if sudo_ok "$spw"; then install_askpass "$spw"; SUDO_PW_USED=$spw; SUDO_TYPED=1; SUDO_STATE="password verified"; return 0; fi
 		echo "  sudo did not accept that password ($tries/3)"
 	done
 	die "sudo did not accept the password - nothing was started"
 }
 setup_sudo
-unset PW spw
+# offer to keep what was typed, so this profile logs in by itself next time (only after the login and sudo both worked)
+if [ -n "$CRED_F" ] && { [ "$LOGIN_TYPED" = 1 ] || [ "$SUDO_TYPED" = 1 ] || [ "$FROM_CRED" = 0 ]; }; then
+	read -r -p "  save this login for profile $(basename "$PROFILE" .mc) in $CRED_F (mode 600, git-ignored)? [y/N] " a || a=""
+	if [[ $a =~ ^[Yy] ]]; then
+		SP=$SUDO_PW_USED; [ "$SP" = "$PW" ] && SP=""      # SUDO_PW only when it differs from the login password
+		cred_save "$CRED_F" "$FPGA_HOST" "$PW" "$SP" && say "saved - next time this profile logs in without asking" || say "could not write $CRED_F"
+	fi
+fi
+unset PW spw SUDO_PW_USED CRED_PW CRED_SUDO_PW SP
+# offer auto-start: next ./bringup.sh goes straight to this mode + profile (only when the login is saved, so nothing is asked)
+if [ "$CHECK_ONLY" = 0 ] && [ "${BRINGUP_AUTO:-0}" = 0 ] && [ -f "$CRED_F" ]; then
+	A_NEW="$([ "$SANITY_MODE" = 1 ] && echo 2 || echo 1):$(basename "$PROFILE" .mc)"
+	if [ "$AUTO_START" != "$A_NEW" ]; then
+		read -r -p "  next time start this ($([ "$SANITY_MODE" = 1 ] && echo sanity tests || echo debug session), profile $(basename "$PROFILE" .mc)) straight away, no questions? [y/N] " a || a=""
+		if [[ $a =~ ^[Yy] ]]; then
+			AUTO_START=$A_NEW; save_conf
+			say "auto-start on - ./bringup.sh --menu shows the menu once, --auto-off turns it off"
+		fi
+	fi
+fi
 
 # ---- 2. find the tools on the FPGA PC (asks only for what it cannot resolve), then the PASS/FAIL table ----
 resolve_paths fpga
 check_group fpga 1 || exit 1
 derive
+
+# ---- GDB run mode (./bringup.sh --linux | --cclass | --both): files checked on the FPGA PC before anything starts ----
+GDB_RUN=${BRINGUP_GDB_RUN:-}; [ "$SANITY_MODE" = 1 ] && GDB_RUN=""     # sanity mode drives GDB itself
+case $GDB_RUN in ""|linux|cclass|both) ;; *) die "unknown GDB run mode '$GDB_RUN' (linux, cclass or both)" ;; esac
+if [ -n "$GDB_RUN" ]; then
+	RHOME=$(target_sh 'echo $HOME')
+	rpath() { local p=$1; [[ $p == "~/"* ]] && p=$RHOME/${p#\~/}; printf '%s' "$p"; }   # ~ = home on the FPGA PC
+	L_ELF=$(rpath "$LINUX_ELF"); L_IMG=$(rpath "$LINUX_IMAGE"); C_ELF=$(rpath "$CCLASS_ELF")
+	need=(); [ "$GDB_RUN" != cclass ] && need+=("$L_ELF" "$L_IMG"); [ "$GDB_RUN" != linux ] && need+=("$C_ELF")
+	for f in "${need[@]}"; do
+		target_sh "[ -f '$f' ]" || die "GDB run mode $GDB_RUN: $f not found on the FPGA PC (set it with e<number> in the profile menu) - nothing was started"
+	done
+	[[ $LINUX_IMAGE_ADDR =~ ^0x[0-9a-fA-F]+$ ]] || die "LINUX_IMAGE_ADDR '$LINUX_IMAGE_ADDR' is not a hex address"
+	say "GDB run mode: $GDB_RUN"
+fi
 [ "$CHECK_ONLY" = 1 ] && exit 0
 
 # ---- 3. dated session folder here, matching log folder on the FPGA PC ----
@@ -184,6 +243,7 @@ echo "$RLOG" > "$RSTATE"
 target_sh "mkdir -p '$RLOG'"
 status "$SD" "SESSION: start ($([ -n "$FPGA_HOST" ] && echo remote || echo local)$([ "$SANITY_MODE" = 1 ] && echo ", sanity mode, profile $(basename "$PROFILE" .mc)"))"
 status "$SD" "SUDO: $SUDO_STATE"
+[ -n "$GDB_RUN" ] && status "$SD" "GDB RUN: $GDB_RUN$([ "$GDB_RUN" != cclass ] && echo " | I-Class: load $L_ELF, restore $L_IMG binary $LINUX_IMAGE_ADDR")$([ "$GDB_RUN" != linux ] && echo " | C-Class: load $C_ELF") | then continue"
 say "logs: $SD"
 
 # ---- 4. rc files on the FPGA PC (load ~/.bashrc aliases, make sudo use the askpass) ----
@@ -214,10 +274,38 @@ mountpoint_of() { printf '%s' "$1" | sed -n 's/.*mount[^&;|]* \([^ &;|]*\)$/\1/p
 mkrc setup "${MOUNT_CMD}
 exit"
 mkrc ocd   "cd '$FPGA_OPENOCD_DIR' && $FPGA_OPENOCD_CMD"
+# GDB command files for the run modes. A command file stops at its first error, so a failed load never runs 'continue'.
+# --both: I-Class load + restore first, then the C-Class load (one JTAG cable), then both continue together.
+GX0=""; GX1=""
+if [ -n "$GDB_RUN" ]; then
+	target_sh "rm -f $RDIR/i_loaded $RDIR/c_loaded"
+	wait_mark() { printf 'echo [bringup] waiting for %s (Ctrl-C to stop waiting)\\n\nshell while [ ! -e %s ]; do sleep 2; done\n' "$1" "$RDIR/$2"; }
+	I_LOAD="echo [bringup] I-Class: load + restore - the restore takes a few minutes\\n
+load $L_ELF
+restore $L_IMG binary $LINUX_IMAGE_ADDR
+echo [bringup] I-Class: load + restore done\\n"
+	C_LOAD="echo [bringup] C-Class: load - this takes about 15 minutes\\n
+load $C_ELF
+echo [bringup] C-Class: load done\\n"
+	case $GDB_RUN in
+		linux)  target_in "cat > $RDIR/gdb0.cmds" <<<"$I_LOAD"$'\ncontinue'; GX0=$RDIR/gdb0.cmds ;;
+		cclass) target_in "cat > $RDIR/gdb1.cmds" <<<"$C_LOAD"$'\ncontinue'; GX1=$RDIR/gdb1.cmds ;;
+		both)
+			target_in "cat > $RDIR/gdb0.cmds" <<<"$I_LOAD
+shell touch $RDIR/i_loaded
+$(wait_mark "the C-Class load on :3334" c_loaded)
+continue"
+			target_in "cat > $RDIR/gdb1.cmds" <<<"$(wait_mark "the I-Class load + restore on :3333" i_loaded)
+$C_LOAD
+shell touch $RDIR/c_loaded
+continue"
+			GX0=$RDIR/gdb0.cmds; GX1=$RDIR/gdb1.cmds ;;
+	esac
+fi
 mkrc gdb0  "$(printf "$wait_port" 3333)
-$(gdb_cmd 0 3333)"
+$(gdb_cmd 0 3333)${GX0:+ -x '$GX0'}"
 mkrc gdb1  "$(printf "$wait_port" 3334)
-$(gdb_cmd 1 3334)"
+$(gdb_cmd 1 3334)${GX1:+ -x '$GX1'}"
 
 # ---- 5. mount shared tools (needs the sudo askpass, so run it before the panes) ----
 if [ -n "$MOUNT_CMD" ]; then
@@ -245,34 +333,30 @@ label "$G1"  "GDB C-Class :3334" colour22 gdb_cpu1 "$SD"
 touch "$SD/.ready"   # panes start only now, so the logs miss nothing
 printf 'OCD=%q\nG0=%q\nG1=%q\nHAVE_ASKPASS=%q\n' "$OCD" "$G0" "$G1" "$HAVE_ASKPASS" > "$PANES"   # read by sanity.sh
 
-# ---- 7. the two gtkterm GUI windows (port and baud are set by hand in each window) ----
+# ---- 7. the two gtkterm GUI windows: port + baud from .config/uart.env (else the profile) ----
+# gtkterm opens the real serial device (it cannot stay on a socat relay pty), so the UART output is saved by hand from gtkterm.
 MANUAL_UART=0
 if [ "$SANITY_MODE" = 0 ]; then                       # sanity mode reads the ports itself
-	SINGLE=0; { [ "${UART_MODE:-dual}" = single ] || { [ -n "$UART0" ] && [ "$UART0" = "$UART1" ]; }; } && SINGLE=1
-	if [ "$SINGLE" = 1 ]; then                        # one shared UART: one relay, one gtkterm (two readers would split the bytes)
+	uart_env_load
+	P0=${U0_PORT:-$UART0}; P1=${U1_PORT:-$UART1}; B0=${U0_BAUD:-$BAUD}; B1=${U1_BAUD:-$BAUD}
+	say "UART0 (I-Class) ${P0:-?} @ $B0, UART1 (C-Class) ${P1:-?} @ $B1  (edit $UART_ENV to change)"
+	if gtkterm_conf "$GT_CRLF"; then say "gtkterm: CR LF auto $([ "$GT_CRLF" = 1 ] && echo on || echo off) (section [bringup] in the gtkterm config on the FPGA PC; details in status.log)"
+	else say "gtkterm: could not write the gtkterm config on the FPGA PC - set CR LF auto by hand (Configuration menu); see status.log"; fi
+	for n in 0 1; do                                  # a port that is not there is reported, and that window is set by hand
+		pv=P$n; if [ -n "${!pv}" ] && ! target_sh "[ -e '${!pv}' ]"; then say "UART$n port ${!pv} not found on the FPGA PC - set it by hand in its gtkterm"; printf -v "$pv" '%s' ""; fi
+	done
+	MANUAL_UART=1
+	SINGLE=0; { [ "${UART_MODE:-dual}" = single ] || { [ -n "$P0" ] && [ "$P0" = "$P1" ]; }; } && SINGLE=1
+	if [ "$SINGLE" = 1 ]; then                        # one shared UART: one gtkterm (two windows cannot hold one port)
 		: > "$SD/.single_uart"
-		if [ "${RELAY_OK:-0}" = 1 ] && [ -n "$UART0" ] && target_sh "[ -e '$UART0' ]"; then
-			start_relay uart0 "$UART0" "$BAUD" "$RLOG"
-			for _ in $(seq 10); do target_sh "[ -e '$RLOG/uart0.pty' ]" && break; sleep 0.5; done
-		fi
-		if target_sh "[ -e '$RLOG/uart0.pty' ]"; then
-			launch_gtkterm uart0 "$RLOG/uart0.pty" "$BAUD"
-			status "$SD" "UART: one shared UART $UART0 @ $BAUD (I-Class + C-Class), logged automatically as uart0.log"
-		else
-			MANUAL_UART=1; launch_gtkterm uart0
-			status "$SD" "UART: one shared UART, no logging relay - save the gtkterm output by hand"
-		fi
-	elif [ "${RELAY_OK:-0}" = 1 ] && [ -n "$UART0" ] && [ -n "$UART1" ] && target_sh "[ -e '$UART0' ] && [ -e '$UART1' ]"; then
-		start_relay uart0 "$UART0" "$BAUD" "$RLOG"; start_relay uart1 "$UART1" "$BAUD" "$RLOG"
-		for _ in $(seq 10); do target_sh "[ -e '$RLOG/uart0.pty' ] && [ -e '$RLOG/uart1.pty' ]" && break; sleep 0.5; done
-	fi
-	if [ "$SINGLE" = 1 ]; then :
-	elif target_sh "[ -e '$RLOG/uart0.pty' ] && [ -e '$RLOG/uart1.pty' ]"; then
-		launch_gtkterm uart0 "$RLOG/uart0.pty" "$BAUD"; launch_gtkterm uart1 "$RLOG/uart1.pty" "$BAUD"
-		status "$SD" "UART: logged automatically - UART0 (I-Class) $UART0, UART1 (C-Class) $UART1 @ $BAUD"
+		if [ -n "$P0" ]; then launch_gtkterm uart0 "$P0" "$B0"; else launch_gtkterm uart0; fi
+		status "$SD" "UART: one shared UART ${P0:-set by hand} @ $B0 (I-Class + C-Class) - save the gtkterm output by hand"
 	else
-		MANUAL_UART=1; launch_gtkterm uart0; launch_gtkterm uart1
-		status "$SD" "UART: no logging relay (socat missing, ports not in the profile, or relay failed) - save gtkterm output by hand"
+		for n in 0 1; do
+			pv=P$n; bv=B$n
+			if [ -n "${!pv}" ]; then launch_gtkterm uart$n "${!pv}" "${!bv}"; else launch_gtkterm uart$n; fi
+		done
+		status "$SD" "UART: gtkterm on UART0 (I-Class) ${P0:-set by hand} @ $B0, UART1 (C-Class) ${P1:-set by hand} @ $B1 - save the output by hand"
 	fi
 fi
 

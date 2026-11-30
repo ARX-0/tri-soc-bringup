@@ -25,21 +25,54 @@ target_bg() { if use_ssh; then rssh -X "$(ssh_host)" "$1" </dev/null & else bash
 
 # ---- the two gtkterm GUI windows ----
 # needs SD (session folder), ASKPASS_ENV and SUDO_A (set when a sudo password is stored)
-launch_gtkterm() {  # launch_gtkterm <uart0|uart1> [pty baud]: with a pty it opens on the logging relay, preset; else set by hand
-	local cmd
-	if [ -n "${2:-}" ]; then cmd="echo \$\$ > $RDIR/gt_$1.pid; exec gtkterm -p $2 -s $3"
-	else cmd="echo \$\$ > $RDIR/gt_$1.pid; ${ASKPASS_ENV}exec sudo $SUDO_A -E gtkterm"; fi
+# gtkterm 1.x drops any pseudo-terminal (it asks udev about the port and closes it when udev does not know it),
+# so it always opens the real serial device.
+# CR LF auto has no command-line switch: it comes from a [bringup] section (a copy of your [default] with crlfauto set),
+# loaded with -c bringup. gtkterm 1.1 reads ~/.gtktermrc, 1.2+ reads ${XDG_CONFIG_HOME:-~/.config}/.gtktermrc
+# (and moves the old file there only when the new one is missing), so the section goes into both.
+# -c must come first: options apply left to right and -c resets port and speed, so -p / -s after it win.
+# The script prints INFO lines for status.log.
+GT_CONF=""
+GTKTERM_RC_SCRIPT='
+crlf=$1
+old="$HOME/.gtktermrc"; new="${XDG_CONFIG_HOME:-$HOME/.config}/.gtktermrc"
+echo "INFO gtkterm version: $(dpkg-query -W -f "\${Version}" gtkterm 2>/dev/null || echo unknown) ($(command -v gtkterm))"
+DEF="[default]\nport\t= /dev/ttyS0\nspeed\t= 115200\nbits\t= 8\nstopbits\t= 1\nparity\t= none\nflow\t= none\nwait_delay\t= 0\nwait_char\t= -1\nrs485_rts_time_before_tx\t= 30\nrs485_rts_time_after_tx\t= 30\necho\t= False\ncrlfauto\t= False\ntimestamp\t= False\nfont\t= \"Monospace 12\"\n"
+put() {  # put <file>: make sure [default] exists, then (re)write [bringup] = [default] + crlfauto
+	local f=$1 body
+	mkdir -p "$(dirname "$f")" || return 1
+	if [ ! -f "$f" ] || ! grep -qx "\[default\]" "$f"; then printf "$DEF" >> "$f"; echo "INFO added [default] to $f"; fi
+	body=$(awk "/^\\[/{d=(\$0==\"[default]\"); next} d" "$f" | grep -v "^crlfauto" | sed "/^[[:space:]]*\$/d")
+	awk "/^\\[/{s=(\$0==\"[bringup]\")} !s" "$f" > "$f.tmp" || return 1
+	printf "[bringup]\n%s\ncrlfauto\t= %s\n" "$body" "$crlf" >> "$f.tmp" && mv -f "$f.tmp" "$f" || return 1
+	echo "INFO [bringup] crlfauto=$crlf written to $f"
+}
+ok=0
+put "$old" && ok=1                       # gtkterm 1.1 (and the file 1.2 moves when the new one is missing)
+[ -f "$new" ] && { put "$new" && ok=1; } # gtkterm 1.2+
+[ $ok = 1 ]
+'
+gtkterm_conf() {  # gtkterm_conf <1|0>: writes the [bringup] sections, logs what it did, sets GT_CONF; 1 when it could not
+	local v=False out rc; [ "$1" = 1 ] && v=True
+	GT_CONF=""
+	out=$(target_in "bash -s -- $v" <<<"$GTKTERM_RC_SCRIPT" 2>&1); rc=$?
+	while IFS= read -r l; do [ -n "$l" ] && status "$SD" "GTKTERM: ${l#INFO }"; done <<<"$out"
+	[ $rc = 0 ] || { status "$SD" "GTKTERM: writing the [bringup] section failed (rc $rc) - CR LF auto not set"; return 1; }
+	GT_CONF="-c bringup"
+}
+launch_gtkterm() {  # launch_gtkterm <uart0|uart1> [device baud]: on the device (as the user if allowed, else via sudo); no device = set by hand
+	local cmd run env
+	env='env HOME="$HOME" XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"'   # under sudo: still your gtkterm config, not root's
+	run="if [ -r '${2:-/nonexistent}' ] && [ -w '${2:-/nonexistent}' ]; then echo \"RUN as \$(id -un): gtkterm $GT_CONF -p ${2:-} -s ${3:-115200}\"; exec gtkterm $GT_CONF"
+	run="$run -p '${2:-}' -s ${3:-115200}; else echo \"RUN via sudo (no rw on ${2:-}): gtkterm $GT_CONF -p ${2:-} -s ${3:-115200}\"; ${ASKPASS_ENV}exec sudo $SUDO_A -E $env gtkterm $GT_CONF -p '${2:-}' -s ${3:-115200}; fi"
+	if [ -n "${2:-}" ]; then cmd="echo \$\$ > $RDIR/gt_$1.pid; $run"
+	else cmd="echo \$\$ > $RDIR/gt_$1.pid; ${ASKPASS_ENV}exec sudo $SUDO_A -E $env gtkterm $GT_CONF"; fi
 	if use_ssh; then rssh -X "$(ssh_host)" "$cmd" > "$SD/gtkterm_$1.out" 2>&1 </dev/null &
 	else bash -c "$cmd" > "$SD/gtkterm_$1.out" 2>&1 </dev/null &
 	fi
 	disown
-	if [ -n "${2:-}" ]; then status "$SD" "GTKTERM: $1 window opened on the relay $2 @ $3 (logged automatically)"
+	if [ -n "${2:-}" ]; then status "$SD" "GTKTERM: $1 window opened on $2 @ $3 (command: gtkterm $GT_CONF -p $2 -s $3; its output: gtkterm_$1.out)"
 	else status "$SD" "GTKTERM: $1 window opened (set port/baud by hand)"; fi
-}
-
-# ---- logging relay (debug mode): serial port <-> pty, everything the board prints also goes into RLOG/uartN.log ----
-start_relay() {  # start_relay <uart0|uart1> <device> <baud> <log folder on the FPGA PC>
-	target_bg "echo \$\$ > $RDIR/relay_$1.pid; ${ASKPASS_ENV}exec sudo $SUDO_A socat -r '$4/$1.log' $2,b$3,raw,echo=0 PTY,link='$4/$1.pty',raw,echo=0,mode=666 2>> '$4/$1.relay.err'"
 }
 
 # ---- start-up cleanup: nothing from an earlier run (or anyone else) may hold the J-Link, the debug ports or the UARTs ----
