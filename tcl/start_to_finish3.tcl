@@ -1,6 +1,6 @@
 #Version: 1.0
 #Version: Prodigy_Player_Pro_RunTime 2025.2
-#Prj Path: /home/s2c_testuser/atul/atul.prj
+#Prj Path: /home/s2c_testuser/software_testing/atul.prj
 puts "add board, the board name is s800, the time is [clock format [clock seconds] -format "%Y-%m-%d %H:%M:%S"] " 
 add_board -ip 192.168.1.6 -name s800 
 
@@ -71,7 +71,7 @@ puts "set current board to s800 "
 set_current_board -n s800
 puts "config fpga start, the time is [clock format [clock seconds] -format "%Y-%m-%d %H:%M:%S"]" 
 set_fpga_alias 1 sgy
-config_fpga 1 /home/s2c_testuser/atul/trisoc_v9.0.1.pdi
+config_fpga 1 /home/s2c_testuser/software_testing/trisoc_v9.0.1.pdi
 puts "config fpga end,   the time is [clock format [clock seconds] -format "%Y-%m-%d %H:%M:%S"]" 
 
 puts ""

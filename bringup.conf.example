@@ -6,8 +6,6 @@
 FPGA_OPENOCD_BIN=/media/gnr/scratch1/NSM/athiram/openocd_files_NSM/openocd
 FPGA_OPENOCD_CFG=/media/gnr/scratch1/NSM/athiram/openocd_files_NSM/openocd_bscan2e.cfg
 FPGA_GDB_BIN=/tools/hw_tools/gcc/riscv64/bin/riscv64-unknown-elf-gdb
-FPGA_ENV_SCRIPT=NONE
-FPGA_MOUNT_CMD=NONE
 # SIM mode (paths on this PC)
 TRISOC_ROOT=$HOME/Documents/NSM/trisoc
 SDK_ROOT=$HOME/Documents/NSM/trisoc_sdk

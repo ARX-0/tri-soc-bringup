@@ -216,6 +216,11 @@ if [ "$CHECK_ONLY" = 0 ] && [ "${BRINGUP_AUTO:-0}" = 0 ] && [ -f "$CRED_F" ]; th
 fi
 
 # ---- 2. find the tools on the FPGA PC (asks only for what it cannot resolve), then the PASS/FAIL table ----
+# OpenOCD, its J-Link .cfg and the RISC-V GDB come straight from the team's folder on the FPGA PC: never asked.
+FPGA_SW_DIR=/home/s2c_testuser/software_testing
+FPGA_OPENOCD_BIN=$FPGA_SW_DIR/openocd
+FPGA_OPENOCD_CFG=$(target_sh "ls -1 $FPGA_SW_DIR/*jlink*.cfg $FPGA_SW_DIR/*.cfg 2>/dev/null | head -n 1")
+FPGA_GDB_BIN=$FPGA_SW_DIR/gcc/riscv64/bin/riscv64-unknown-elf-gdb
 resolve_paths fpga
 check_group fpga 1 || exit 1
 derive
@@ -247,7 +252,6 @@ status "$SD" "SUDO: $SUDO_STATE"
 say "logs: $SD"
 
 # ---- 4. rc files on the FPGA PC (load ~/.bashrc aliases, make sudo use the askpass) ----
-ENV_LINE=":"; has_val FPGA_ENV_SCRIPT && ENV_LINE="[ -f '$FPGA_ENV_SCRIPT' ] && . '$FPGA_ENV_SCRIPT'"
 SUDO_RC=":"; ASKPASS_ENV=""; SUDO_A=""   # with a stored password sudo runs as 'sudo -A'; if sudo is passwordless plain sudo is used
 if [ "$HAVE_ASKPASS" = 1 ]; then
 	SUDO_RC="export SUDO_ASKPASS=$RDIR/askpass"$'\n''sudo() { command sudo -A "$@"; }'
@@ -261,7 +265,6 @@ mkrc() {  # mkrc <name> <commands>
 [ -f ~/.bashrc ] && . ~/.bashrc
 shopt -s expand_aliases
 ${SUDO_RC}
-${ENV_LINE}
 $2
 EOF
 }
@@ -269,10 +272,6 @@ wait_port='for i in $(seq 120); do ss -ltn | grep -q ":%s " && break; sleep 1; d
 gdb_cmd() {  # gdb_cmd <cpu number> <port>: GDB also writes its own clean transcript (commands + output) on the FPGA PC
 	echo "'$FPGA_GDB_BIN' -ex 'set logging file $RLOG/gdb_cpu$1.log' -ex 'set logging overwrite off' -ex 'set logging enabled on' -ex 'set trace-commands on' -ex 'set remotetimeout unlimited' -ex 'target remote localhost:$2'"
 }
-MOUNT_CMD=""; has_val FPGA_MOUNT_CMD && MOUNT_CMD=$FPGA_MOUNT_CMD
-mountpoint_of() { printf '%s' "$1" | sed -n 's/.*mount[^&;|]* \([^ &;|]*\)$/\1/p'; }   # last word of the mount command
-mkrc setup "${MOUNT_CMD}
-exit"
 mkrc ocd   "cd '$FPGA_OPENOCD_DIR' && $FPGA_OPENOCD_CMD"
 # GDB command files for the run modes. A command file stops at its first error, so a failed load never runs 'continue'.
 # --both: I-Class load + restore first, then the C-Class load (one JTAG cable), then both continue together.
@@ -306,17 +305,6 @@ mkrc gdb0  "$(printf "$wait_port" 3333)
 $(gdb_cmd 0 3333)${GX0:+ -x '$GX0'}"
 mkrc gdb1  "$(printf "$wait_port" 3334)
 $(gdb_cmd 1 3334)${GX1:+ -x '$GX1'}"
-
-# ---- 5. mount shared tools (needs the sudo askpass, so run it before the panes) ----
-if [ -n "$MOUNT_CMD" ]; then
-	MP=$(mountpoint_of "$MOUNT_CMD")
-	if [ -n "$MP" ] && target_sh "findmnt -rn '$MP' >/dev/null"; then
-		say "$MP is already mounted - skipping the mount command"
-	else
-		say "running: $MOUNT_CMD"
-		eval "$(pane_cmd setup)" || true
-	fi
-fi
 
 # ---- 6. primary tmux window ----
 OCD=$(tmux new-session -d -s "$SESSION" -n status -x 240 -y 60 -P -F '#{pane_id}' "$(pane_wrap "$SD" "$(pane_cmd ocd)")") || die "tmux failed to start"
