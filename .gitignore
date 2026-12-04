@@ -1,6 +1,8 @@
 bringup.conf
 bringup.conf.broken
-.claude/
+# Claude Code: the shared project rules (deny the login folder) are committed, personal settings are not
+.claude/*
+!.claude/settings.json
 bringup_logs/
 *.log
 *.part

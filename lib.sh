@@ -21,8 +21,6 @@ PATH_TABLE=(
 "FPGA_OPENOCD_BIN|OpenOCD - the JTAG debug server that GDB connects to|exe:openocd|exe|fpga|0"
 "FPGA_OPENOCD_CFG|OpenOCD config for the FPGA JTAG chain (a .cfg next to the binary)|cfg:FPGA_OPENOCD_BIN|file|fpga|0"
 "FPGA_GDB_BIN|RISC-V GDB - the debugger that attaches to OpenOCD|exe:riscv64-unknown-elf-gdb@riscvmul|exe|fpga|0"
-"FPGA_ENV_SCRIPT|Tool environment script (what the shorthand v24 sources, e.g. Vivado settings)|alias:v24|file|fpga|1"
-"FPGA_MOUNT_CMD|Command that mounts the shared lab tools (what the shorthand hwmountnfs runs)|alias:hwmountnfs|mountcmd|fpga|1"
 "TRISOC_ROOT|Tri-SoC source tree (its bin/ holds the simulator 'out')|dir:Soc.bsv|dir|sim|0"
 "SDK_ROOT|Tri-SoC SDK (has software/examples)|dir:software/examples+^TRISOC_ROOT|dir|sim|0"
 "SIM_SCRIPTS_DIR|Helper scripts: generate_codemem.sh, save_sim.sh, clear_bin_files.sh|dir:generate_codemem.sh+HERE|dir|sim|0"
