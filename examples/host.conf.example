@@ -1,0 +1,8 @@
+# local/hosts/<user@host>.conf - FPGA tool paths for ONE FPGA PC (local/hosts/local.conf = this PC).
+# Written by bringup the first time you log in to that PC; edit by hand or run ./bringup.sh --reconfigure.
+# All paths are on the FPGA PC.
+FPGA_OPENOCD_BIN=/opt/openocd/bin/openocd
+FPGA_OPENOCD_CFG=/opt/openocd/bin/tri_soc_jtag.cfg        # two 'target create' lines: core 0 then core 1
+FPGA_GDB_BIN=/opt/riscv/bin/riscv64-unknown-elf-gdb
+FPGA_ENV_SCRIPT=/tools/Xilinx/Vivado/2024.1/settings64.sh # sourced in every pane first; NONE = nothing
+FPGA_MOUNT_CMD=NONE                                        # e.g. 'mount /tools' - run once before the panes start

@@ -1,24 +1,40 @@
 #!/usr/bin/env bash
-# fpga.sh - FPGA emulation.
-#   Primary terminal (tmux, one window "status"): OpenOCD on top, GDB cpu0 | GDB cpu1 below.
-#   Two separate gtkterm GUI windows (UART0, UART1): you pick port and baud in each window yourself.
-#   fpga.sh           asks log folder, IP and password, checks paths, opens everything  (normally started by bringup.sh)
-#   fpga.sh --check   login + path check only
-#   fpga.sh stop      full exit: collect logs, close gtkterm, OpenOCD, GDB, tmux and the ssh connection
-# Exit while running: Ctrl-b Q inside tmux, or Ctrl-b d and then type quit.
-# The log folder, the IP and the password are asked every run. The IP and password are never saved.
+# SPDX-License-Identifier: MIT
+#
+# lib/fpga.sh - one FPGA session: login, sudo, tool check, start-up cleanup, OpenOCD + GDB in tmux.
+# Started by ./bringup.sh (menu 1, 2 or 4); not meant to be run by hand.
+#
+#   fpga.sh [--check] [--sanity | --evidence]
+#       --check     login + tool check only
+#       --sanity    menu 2: no gtkterm; opens the sanity test menu (lib/sanity/main.sh) in a tmux window
+#       --evidence  menu 4: debug-module evidence capture (lib/evidence.sh), no panes
+#   fpga.sh stop    full exit: collect logs, close gtkterm, OpenOCD, GDB, tmux and the ssh connection
+#
+# Layout (tmux session "fpga_bringup", window "status"): OpenOCD on top, GDB core 0 | GDB core 1 below.
+# Debug mode adds one gtkterm window per UART on the FPGA PC.
+# Exit while running: Ctrl-b Q inside tmux, Ctrl-b d then "quit", or ./bringup.sh stop.
+# The log folder, the IP and the password are asked every run; the IP and password are never saved.
+#
+# Interactive script: it uses set -u but not set -e, because many probes are expected to fail
+# (a missing file, a port not up yet) and are checked explicitly.
 set -u
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=lib.sh
-. "$HERE/lib.sh"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=lib/common.sh
+. "$ROOT/lib/common.sh"
+# shellcheck source=lib/fpga_common.sh
+. "$ROOT/lib/fpga_common.sh"
 load_conf
 
-SELF=$(readlink -f "$0")
-. "$HERE/fpga_common.sh"
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+STOP_HINT="$ROOT/bringup.sh stop"
 
-pane_cmd()  {  # command line that opens an interactive shell on the FPGA PC using rc file $1
+pane_cmd() {  # pane_cmd <rc name>: command line (for a tmux pane) that opens a shell on the FPGA PC with that rc file
 	local rc="bash --rcfile $RDIR/$1.rc -i"
 	if [ -n "$FPGA_HOST" ]; then echo "ssh ${SSH_OPTS[*]} -X -t $FPGA_HOST $rc"; else echo "$rc"; fi
+}
+run_rc() {  # run_rc <rc name>: same shell, run here in the foreground (used for the mount command)
+	if [ -n "$FPGA_HOST" ]; then ssh "${SSH_OPTS[@]}" -X -t "$FPGA_HOST" bash --rcfile "$RDIR/$1.rc" -i
+	else bash --rcfile "$RDIR/$1.rc" -i; fi
 }
 
 # ---- logs: copy what the FPGA PC wrote into the session folder, write SUMMARY.txt ----
@@ -46,11 +62,12 @@ collect_logs() {  # collect_logs <session-folder> <log-folder-on-FPGA-PC>
 		echo "Session : $SD"
 		echo "Stopped : $(date '+%F %T')"
 		echo
-		for f in status.log openocd.log gdb_cpu0.log gdb_cpu1.log gdb_cpu0_clean.log gdb_cpu1_clean.log uart0.log uart1.log $([ -d "$SD/sanity" ] && echo sanity/report.txt); do
+		[ -f "$SD/.evidence" ] || for f in status.log openocd.log gdb_cpu0.log gdb_cpu1.log gdb_cpu0_clean.log gdb_cpu1_clean.log uart0.log uart1.log $([ -d "$SD/sanity" ] && echo sanity/report.txt); do
 			if [ -s "$SD/$f" ]; then printf '  %-20s %s bytes%s\n' "$f" "$(stat -c %s "$SD/$f")" "$([ "$f" = uart1.log ] && [ -f "$SD/.single_uart" ] && echo '  (same UART as uart0.log - single-UART bitstream)')"
 			else printf '  %-20s MISSING\n' "$f"; fi
 		done
-		for n in uart0 uart1; do
+		[ -f "$SD/.evidence" ] && { echo; echo "  evidence: $(find "$SD" -maxdepth 1 -name 'evidence_*.zip' | sort | tail -n 1)"; echo "  summary : $SD/evidence/summary.md"; }
+		[ -f "$SD/.evidence" ] || for n in uart0 uart1; do
 			[ -s "$SD/$n.log" ] || { echo; echo "WARNING: nothing recorded for $n.log (no output, or the logging relay was not running; manual gtkterm save path was $RLOG/$n.log)"; }
 		done
 	} > "$SD/SUMMARY.txt"
@@ -63,15 +80,16 @@ uart_saved() {  # uart_saved <log-folder-on-FPGA-PC>: true when the gtkterm log(
 # ---- the single full exit ----
 stop_body() {
 	local SD RLOG
-	: > "$STOPPING"                                                          # tells a running sanity.sh not to reopen gtkterm
+	: > "$STOPPING"                                                          # tells a running sanity engine that a full stop is underway
 	SD=$(cat "$STATE" 2>/dev/null); RLOG=$(cat "$RSTATE" 2>/dev/null)
 	if [ -d "$SD" ] && [ -f "$SD/.test_running" ]; then                     # 0. a sanity test is running: let it judge and save first
 		: > "$SD/.stop_req"; say "a sanity test is running - waiting for its verdict and UART log (up to 30 s) ..."
 		for _ in $(seq 30); do [ -f "$SD/.judged" ] && break; sleep 1; done
-		[ -f "$SD/.judged" ] && say "verdict recorded in sanity/report.txt" || say "no verdict after 30 s - saving the raw UART capture instead"
+		if [ -f "$SD/.judged" ]; then say "verdict recorded in sanity/report.txt"
+		else say "no verdict after 30 s - saving the raw UART capture instead"; fi
 	fi
 	[ -d "$SD" ] && [ -n "$RLOG" ] && collect_logs "$SD" "$RLOG"           # 1. logs first, while gtkterm and ssh are still alive
-	target_sh "for f in $RDIR/gt_*.pid $RDIR/cap_*.pid $RDIR/relay_*.pid; do [ -f \"\$f\" ] && kill \$(cat \"\$f\") 2>/dev/null; rm -f \"\$f\"; done; true" 2>/dev/null   # 2. gtkterm windows + sanity captures of this tool
+	target_sh "$(pidfile_kill_sh 'gt_*.pid' 'cap_*.pid' 'relay_*.pid')" 2>/dev/null   # 2. gtkterm windows, relays, sanity captures
 	case $RLOG in "$REMOTE_LOGS"/?*) target_sh "rm -rf '$RLOG'" 2>/dev/null ;; esac   # 2b. nothing of this run stays on the FPGA PC
 	[ -d "$SD" ] && rm -f "$SD/gtkterm_uart0.out" "$SD/gtkterm_uart1.out" "$SD/.ready" "$SD/.stop_req" "$SD/.judged" "$SD/.test_running"   # not needed after the run
 	tmux unbind-key -T prefix Q 2>/dev/null
@@ -90,16 +108,24 @@ do_stop()       { ( flock -n 9 || exit 0; stop_body ) 9>"$LOCKF"; }      # a sec
 wait_stop_done(){ ( flock -w 120 9 ) 9>"$LOCKF"; }                      # wait for a running stop (e.g. from the Ctrl-b Q hotkey)
 
 [ "${1:-}" = stop ] && { do_stop; exit 0; }
-CHECK_ONLY=0; SANITY_MODE=0
-case "${1:-}" in --check) CHECK_ONLY=1 ;; --sanity) SANITY_MODE=1 ;; esac
-tmux has-session -t "$SESSION" 2>/dev/null && die "session '$SESSION' already running: tmux attach -t $SESSION   (or: $0 stop)"
+CHECK_ONLY=0; SANITY_MODE=0; EVIDENCE_MODE=0
+for a in "$@"; do
+	case $a in
+		--check)    CHECK_ONLY=1 ;;
+		--sanity)   SANITY_MODE=1 ;;
+		--evidence) EVIDENCE_MODE=1 ;;
+		*)          die "fpga.sh: unknown option $a" ;;
+	esac
+done
+NEED_GUI=1; [ "$SANITY_MODE$EVIDENCE_MODE" = 00 ] || NEED_GUI=0   # gtkterm / X display only in debug mode
+tmux has-session -t "$SESSION" 2>/dev/null && die "session '$SESSION' already running: tmux attach -t $SESSION   (or: $STOP_HINT)"
 command -v tmux >/dev/null || die "tmux not found: sudo apt install tmux"
 rm -f "$STATE" "$RSTATE" "$PANES" "$STOPPING"      # leftovers of a crashed run must not be mistaken for this one
 
 # ---- 1. profile (log folder, UART ports), IP, password (IP and password every run) ----
 echo
-# shellcheck source=profiles.sh
-. "$HERE/profiles.sh"
+# shellcheck source=lib/profiles.sh
+. "$ROOT/lib/profiles.sh"
 if [ "$CHECK_ONLY" = 0 ]; then
 	pick_profile
 	if [ -n "$LOG_ROOT" ] && mkdir -p "$LOG_ROOT" 2>/dev/null && [ -w "$LOG_ROOT" ]; then
@@ -115,6 +141,7 @@ read -r -p "  FPGA PC as user@ip (blank = this PC): " FPGA_HOST
 if [ -n "$FPGA_HOST" ] && [[ $FPGA_HOST != *@* ]]; then
 	read -r -p "  user name on $FPGA_HOST: " u; FPGA_HOST=$u@$FPGA_HOST
 fi
+load_host_conf "${FPGA_HOST:-local}"   # each FPGA PC keeps its own tool paths
 PW=""
 if [ -n "$FPGA_HOST" ]; then   # remote: the ssh login password. Local (blank IP): no login, so nothing to ask here.
 	while [ -z "$PW" ]; do
@@ -129,6 +156,7 @@ trap '[ "$KEEP" = 1 ] || do_stop' EXIT
 rm -f "$SOCK"
 if [ -n "$FPGA_HOST" ]; then
 	ASK=$(mktemp); chmod 700 "$ASK"
+	# shellcheck disable=SC2016  # $BRINGUP_PW expands when ssh runs the askpass script
 	printf '#!/bin/sh\necho "$BRINGUP_PW"\n' > "$ASK"
 	BRINGUP_PW="$PW" SSH_ASKPASS="$ASK" SSH_ASKPASS_REQUIRE=force ssh -X -M -fN "${SSH_OPTS[@]}" "$FPGA_HOST" \
 		|| { rm -f "$ASK"; die "ssh login failed"; }
@@ -182,7 +210,7 @@ SD=$(new_session "$FPGA_LOGS" fpga)
 RLOG=$REMOTE_LOGS/$(basename "$SD")
 echo "$RLOG" > "$RSTATE"
 target_sh "mkdir -p '$RLOG'"
-status "$SD" "SESSION: start ($([ -n "$FPGA_HOST" ] && echo remote || echo local)$([ "$SANITY_MODE" = 1 ] && echo ", sanity mode, profile $(basename "$PROFILE" .mc)"))"
+status "$SD" "SESSION: start ($([ -n "$FPGA_HOST" ] && echo remote || echo local)$([ "$SANITY_MODE" = 1 ] && echo ", sanity mode, profile $(basename "$PROFILE" .mc)")$([ "$EVIDENCE_MODE" = 1 ] && echo ", debug evidence, profile $(basename "$PROFILE" .mc)"))"
 status "$SD" "SUDO: $SUDO_STATE"
 say "logs: $SD"
 
@@ -193,9 +221,57 @@ if [ "$HAVE_ASKPASS" = 1 ]; then
 	SUDO_RC="export SUDO_ASKPASS=$RDIR/askpass"$'\n''sudo() { command sudo -A "$@"; }'
 	ASKPASS_ENV="SUDO_ASKPASS=$RDIR/askpass "; SUDO_A="-A"
 fi
-# stale OpenOCDs / relays / gtkterms (ours or anyone's) would hold the J-Link or answer on 3333 instead of ours
-clean_fpga_pc || die "the J-Link or a debug port is still in use on the FPGA PC (see above) - nothing was started"
-rm -f "$SD/.ocd_ok" "$SD/.ocd_fail"
+# stale OpenOCDs / relays / gtkterms (ours or anyone's) would hold the J-Link or answer on the GDB ports instead of ours
+clean_fpga_pc || die "the JTAG adapter or a debug port is still in use on the FPGA PC (see above) - nothing was started"
+rm -f "$SD/.ocd_ok" "$SD/.ocd_fail" "$SD/.ccore"
+
+# ---- menu 4: debug-module evidence for the RTL designer (no panes, no mount, no probe) ----
+if [ "$EVIDENCE_MODE" = 1 ]; then
+	# shellcheck source=lib/evidence.sh
+	. "$ROOT/lib/evidence.sh"
+	run_evidence
+	exit 0                                                  # the EXIT trap does the full stop (ssh link, files on the FPGA PC)
+fi
+
+# ---- single-core bitstream (profile CORES=c): one-target copy of the OpenOCD config, then find the C-Class hart ----
+if [ "${CORES:-both}" = c ]; then
+	: > "$SD/.ccore"
+	CC_CFG=$RLOG/ocd_ccore.cfg
+	ORIG_CFG=$(target_sh "cat '$FPGA_OPENOCD_CFG'" 2>/dev/null) || die "could not read the OpenOCD config $FPGA_OPENOCD_CFG on the FPGA PC"
+	mk_cc_cfg() {  # mk_cc_cfg <coreid>: write the one-target config on the FPGA PC and a copy in the session folder
+		single_cfg "$1" <<<"$ORIG_CFG" > "$SD/ocd_ccore.cfg" || return 1
+		target_in "cat > '$CC_CFG'" < "$SD/ocd_ccore.cfg"
+	}
+	mk_cc_cfg 0 || die "CORES=c: $FPGA_OPENOCD_CFG does not have exactly two 'target create' lines - make a single-core config by hand and set FPGA_OPENOCD_CFG to it (bringup.conf)"
+	OCD_SEARCH="-s '$FPGA_OPENOCD_DIR' -s '$(dirname "$FPGA_OPENOCD_CFG")'"   # the copy lives in the log folder; relative 'source' lines still resolve
+	probe_core() {  # probe_core <coreid>: short OpenOCD run (init + shutdown); 0 when the C-Class is examined and halted
+		local log="$SD/ocd_probe$1.log"
+		mk_cc_cfg "$1" || return 1
+		target_sh "cd '$FPGA_OPENOCD_DIR' && ${ASKPASS_ENV}sudo $SUDO_A timeout 25 ./$(basename "$FPGA_OPENOCD_BIN") $OCD_SEARCH -f '$CC_CFG' -c 'init; shutdown'" > "$log" 2>&1
+		case $(ocd_verdict "$log" "$GDB_PORT_C") in FAIL:*) return 1 ;; esac
+		grep -q 'Examination succeed' "$log"
+	}
+	CID=""
+	case ${CORE_ID:-auto} in 0|1) say "C-Class only: trying the saved hart $CORE_ID"; probe_core "$CORE_ID" && CID=$CORE_ID ;; esac
+	if [ -z "$CID" ]; then
+		for c in 0 1; do
+			[ "$c" = "${CORE_ID:-auto}" ] && continue
+			say "C-Class only: probing hart $c ..."
+			probe_core "$c" && { CID=$c; break; }
+		done
+	fi
+	if [ -z "$CID" ]; then
+		why=$(grep -m1 -E 'Unable to halt|failed to halt|Examination failed|does not exist|nonexistent|Error:' "$SD/ocd_probe0.log" 2>/dev/null | cut -c1-120)
+		msg="the C-Class does not halt on hart 0 or 1 (${why:-see ocd_probe0.log / ocd_probe1.log}) - re-program + reset the FPGA; if it still fails right after programming, the bitstream or its boot code keeps the core busy (menu 4 captures evidence for the RTL designer)"
+		status "$SD" "OPENOCD: failed - $msg"; echo "$msg" > "$SD/.ocd_fail"
+		die "$msg"
+	fi
+	mk_cc_cfg "$CID"
+	[ "${CORE_ID:-auto}" = "$CID" ] || { CORE_ID=$CID; profile_save "$PROFILE"; }
+	FPGA_OPENOCD_CMD="sudo ./$(basename "$FPGA_OPENOCD_BIN") $OCD_SEARCH -f $CC_CFG"
+	status "$SD" "OPENOCD: C-Class only - hart $CID (saved as CORE_ID), one-target config ocd_ccore.cfg, GDB :$GDB_PORT_C"
+	say "C-Class answers on hart $CID - OpenOCD runs with the one-target config (copy: $SD/ocd_ccore.cfg)"
+fi
 mkrc() {  # mkrc <name> <commands>
 	target_in "cat > $RDIR/$1.rc" <<EOF
 [ -f ~/.bashrc ] && . ~/.bashrc
@@ -205,7 +281,7 @@ ${ENV_LINE}
 $2
 EOF
 }
-wait_port='for i in $(seq 120); do ss -ltn | grep -q ":%s " && break; sleep 1; done'
+wait_port_cmd() { echo "for i in \$(seq 120); do ss -ltn | grep -q ':$1 ' && break; sleep 1; done"; }   # shell line: wait for a port
 gdb_cmd() {  # gdb_cmd <cpu number> <port>: GDB also writes its own clean transcript (commands + output) on the FPGA PC
 	echo "'$FPGA_GDB_BIN' -ex 'set logging file $RLOG/gdb_cpu$1.log' -ex 'set logging overwrite off' -ex 'set logging enabled on' -ex 'set trace-commands on' -ex 'set remotetimeout unlimited' -ex 'target remote localhost:$2'"
 }
@@ -214,10 +290,10 @@ mountpoint_of() { printf '%s' "$1" | sed -n 's/.*mount[^&;|]* \([^ &;|]*\)$/\1/p
 mkrc setup "${MOUNT_CMD}
 exit"
 mkrc ocd   "cd '$FPGA_OPENOCD_DIR' && $FPGA_OPENOCD_CMD"
-mkrc gdb0  "$(printf "$wait_port" 3333)
-$(gdb_cmd 0 3333)"
-mkrc gdb1  "$(printf "$wait_port" 3334)
-$(gdb_cmd 1 3334)"
+[ "${CORES:-both}" = c ] || mkrc gdb0 "$(wait_port_cmd "$GDB_PORT_I")
+$(gdb_cmd 0 "$GDB_PORT_I")"
+mkrc gdb1 "$(wait_port_cmd "$GDB_PORT_C")
+$(gdb_cmd 1 "$GDB_PORT_C")"
 
 # ---- 5. mount shared tools (needs the sudo askpass, so run it before the panes) ----
 if [ -n "$MOUNT_CMD" ]; then
@@ -226,7 +302,7 @@ if [ -n "$MOUNT_CMD" ]; then
 		say "$MP is already mounted - skipping the mount command"
 	else
 		say "running: $MOUNT_CMD"
-		eval "$(pane_cmd setup)" || true
+		run_rc setup || true
 	fi
 fi
 
@@ -235,15 +311,20 @@ OCD=$(tmux new-session -d -s "$SESSION" -n status -x 240 -y 60 -P -F '#{pane_id}
 tmux set-option -t "$SESSION" mouse on
 tmux set-option -t "$SESSION" status-right-length 60
 tmux set-option -t "$SESSION" status-right " Ctrl-b Q = stop all + save logs "
-tmux bind-key -T prefix Q confirm-before -p "Stop EVERYTHING? Save the gtkterm logs first! (y/n)" "run-shell -b \"'$SELF' stop\""
-G0=$(tmux split-window -v -l 70% -t "$OCD" -P -F '#{pane_id}' "$(pane_wrap "$SD" "$(pane_cmd gdb0)")")
-G1=$(tmux split-window -h -t "$G0" -P -F '#{pane_id}' "$(pane_wrap "$SD" "$(pane_cmd gdb1)")")
+tmux bind-key -T prefix Q confirm-before -p "Stop EVERYTHING? Save the gtkterm logs first! (y/n)" "run-shell -b \"bash '$SELF' stop\""
+if [ "${CORES:-both}" = c ]; then                     # single-core bitstream: no I-Class GDB
+	G0=""
+	G1=$(tmux split-window -v -l 70% -t "$OCD" -P -F '#{pane_id}' "$(pane_wrap "$SD" "$(pane_cmd gdb1)")")
+else
+	G0=$(tmux split-window -v -l 70% -t "$OCD" -P -F '#{pane_id}' "$(pane_wrap "$SD" "$(pane_cmd gdb0)")")
+	G1=$(tmux split-window -h -t "$G0" -P -F '#{pane_id}' "$(pane_wrap "$SD" "$(pane_cmd gdb1)")")
+fi
 tmux_look "$SESSION:status"
-label "$OCD" "OpenOCD"          colour58 openocd  "$SD"
-label "$G0"  "GDB I-Class :3333" colour17 gdb_cpu0 "$SD"
-label "$G1"  "GDB C-Class :3334" colour22 gdb_cpu1 "$SD"
+label "$OCD" "OpenOCD$([ "${CORES:-both}" = c ] && echo ' (C-Class only)')" colour58 openocd  "$SD"
+[ -n "$G0" ] && label "$G0"  "GDB I-Class :$GDB_PORT_I" colour17 gdb_cpu0 "$SD"
+label "$G1"  "GDB C-Class :$GDB_PORT_C" colour22 gdb_cpu1 "$SD"
 touch "$SD/.ready"   # panes start only now, so the logs miss nothing
-printf 'OCD=%q\nG0=%q\nG1=%q\nHAVE_ASKPASS=%q\n' "$OCD" "$G0" "$G1" "$HAVE_ASKPASS" > "$PANES"   # read by sanity.sh
+printf 'OCD=%q\nG0=%q\nG1=%q\nHAVE_ASKPASS=%q\n' "$OCD" "$G0" "$G1" "$HAVE_ASKPASS" > "$PANES"   # read by the sanity engine
 
 # ---- 7. the two gtkterm GUI windows (port and baud are set by hand in each window) ----
 MANUAL_UART=0
@@ -257,7 +338,7 @@ if [ "$SANITY_MODE" = 0 ]; then                       # sanity mode reads the po
 		fi
 		if target_sh "[ -e '$RLOG/uart0.pty' ]"; then
 			launch_gtkterm uart0 "$RLOG/uart0.pty" "$BAUD"
-			status "$SD" "UART: one shared UART $UART0 @ $BAUD (I-Class + C-Class), logged automatically as uart0.log"
+			status "$SD" "UART: one shared UART $UART0 @ $BAUD ($([ "${CORES:-both}" = c ] && echo 'C-Class only' || echo 'I-Class + C-Class')), logged automatically as uart0.log"
 		else
 			MANUAL_UART=1; launch_gtkterm uart0
 			status "$SD" "UART: one shared UART, no logging relay - save the gtkterm output by hand"
@@ -285,16 +366,16 @@ ocd_failed() {
 }
 ( v=WAIT
   for _ in $(seq 120); do
-	v=$(ocd_verdict "$SD/openocd.log")
+	v=$(ocd_verdict "$SD/openocd.log" "$(CORE_PORTS)")
 	case $v in FAIL:*) ocd_failed "${v#FAIL:}"; exit 0 ;; UP) break ;; esac
 	sleep 2
   done
   [ "$v" = UP ] || { ocd_failed "GDB ports not up after 240 s - see openocd.log (sudo, JTAG cable or config?)"; exit 0; }
   sleep 3                                                     # settle: a crash right after "Listening" shows up here
-  v=$(ocd_verdict "$SD/openocd.log")
+  v=$(ocd_verdict "$SD/openocd.log" "$(CORE_PORTS)")
   case $v in FAIL:*) ocd_failed "${v#FAIL:}"; exit 0 ;; esac
   target_sh "pgrep -f '$OCD_NAME -f' >/dev/null" || { ocd_failed "OpenOCD exited right after starting - see openocd.log"; exit 0; }
-  status "$SD" "OPENOCD: GDB port 3333 up"; status "$SD" "OPENOCD: GDB port 3334 up"
+  for p in $(CORE_PORTS); do status "$SD" "OPENOCD: GDB port $p up"; done
   : > "$SD/.ocd_ok"
 ) >/dev/null 2>&1 &
 disown
@@ -302,19 +383,19 @@ disown
 if [ "$SANITY_MODE" = 1 ]; then
 	echo
 	echo "  sanity mode: window 'sanity' = test menu + UART0 (I-Class) / UART1 (C-Class); window 'status' = OpenOCD + both GDBs"
-	echo "  EXIT everything: x in the sanity menu (or Ctrl-b Q, or $0 stop)"
+	echo "  EXIT everything: x in the sanity menu (or Ctrl-b Q, or $STOP_HINT)"
 	echo
 	trap : INT                                          # Ctrl-C at the sanity questions ends only that step, not the session
-	if ! bash "$HERE/sanity.sh" --session "$PROFILE"; then
+	if ! bash "$ROOT/lib/sanity/main.sh" --session "$PROFILE"; then
 		why=$(grep 'SANITY: could not start' "$SD/status.log" 2>/dev/null | tail -n 1 | sed 's/.*could not start - //')
 		echo; say "the sanity menu did not start${why:+: $why}"
-		say "OpenOCD and both GDBs are still running - fix the cause and run ./sanity.sh, or close with Ctrl-b Q / $0 stop"
+		say "OpenOCD and GDB are still running - fix the cause and run '$ROOT/bringup.sh sanity', or close with Ctrl-b Q / $STOP_HINT"
 		read -r -p "  press Enter to continue " _ || true
 	fi
 	trap - INT
 else
 	echo
-	echo "  primary window : OpenOCD (top), GDB I-Class :3333 | GDB C-Class :3334 (bottom); UART0 (I-Class) / UART1 (C-Class) are the two gtkterm windows"
+	echo "  primary window : OpenOCD (top), GDB I-Class :$GDB_PORT_I | GDB C-Class :$GDB_PORT_C (bottom); UART0 (I-Class) / UART1 (C-Class) are the gtkterm windows"
 	if [ "$MANUAL_UART" = 1 ]; then
 		echo "  SAVE THE UART OUTPUT before you exit: in each gtkterm window, File > Save raw file (or Log > To file), save to"
 		echo "      UART0 (I-Class) -> $RLOG/uart0.log"
@@ -324,7 +405,7 @@ else
 		echo "  UART output is logged automatically (gtkterm opens on the logging relays, port and baud preset);"
 		echo "  the exit saves it as uart0.log (I-Class) and uart1.log (C-Class) in $SD"
 	fi
-	echo "  EXIT everything : Ctrl-b Q inside tmux,  or  Ctrl-b d and type  quit  here,  or  $0 stop"
+	echo "  EXIT everything : Ctrl-b Q inside tmux,  or  Ctrl-b d and type  quit  here,  or  $STOP_HINT"
 	echo
 fi
 

@@ -1,71 +1,154 @@
 # tri-soc-bringup
 
-One launcher for Tri-SoC work: **FPGA emulation** (OpenOCD + 2 GDB + 2 UART terminals) and **simulation** (the `trisoc` flow). Paths are asked once and checked, so it moves between PCs.
+One launcher for bringing up the Tri-SoC (I-Class + C-Class RISC-V cores) on an FPGA or in simulation:
+debug sessions, **automated sanity tests** for a freshly programmed bitstream, and simulation runs.
+
+```
+$ ./bringup.sh
+  Tri-SoC bring-up
+    1) FPGA debug session   OpenOCD + GDB per core (I-Class :3333, C-Class :3334) + gtkterm per UART
+    2) FPGA sanity tests    same session without gtkterm; runs your tests file and writes a report
+    3) SIM                  simulation: interactive tmux run or headless batch
+    4) FPGA debug evidence  a core will not halt: capture the debug-module state for the RTL designer
+```
+
+## Contents
+
+- [What it does](#what-it-does)
+- [Requirements](#requirements)
+- [Quick start](#quick-start)
+- [Sanity tests](#sanity-tests)
+- [Command reference](#command-reference)
+- [Repository layout](#repository-layout)
+- [Glossary](#glossary)
+- [Documentation](#documentation)
+
+## What it does
+
+- **Finds your tools.** OpenOCD, GDB, the OpenOCD config and the SIM tools are searched for (on the FPGA PC over
+  ssh for FPGA mode), listed with their version, and you pick one. Choices are checked every run and saved in `local/`.
+- **Opens a complete debug session.** It logs in once (ssh master connection), checks sudo, cleans up stale
+  OpenOCD/UART users (after asking), and starts OpenOCD plus one GDB per core in tmux. UART output is logged automatically.
+- **Runs automated sanity tests.** Your tests file says which ELF runs on which core and what each UART must (or
+  must not) print. The tool loads, runs, watches the UARTs, judges every test and writes a report.
+- **Keeps every session.** Each run gets a dated folder with `status.log`, OpenOCD/GDB/UART logs and `SUMMARY.txt`.
 
 ## Requirements
-- Local PC: `bash`, `tmux`, `ssh` with X forwarding. SIM also needs `make`, `elf2hex`, `openocd`, `riscv64-unknown-elf-gdb` and a built simulator (`bin/out`).
-- FPGA PC: `gtkterm`, OpenOCD, RISC-V GDB, `sudo`, `xauth` (for X windows).
+
+| Where | What |
+|---|---|
+| This PC | `bash` 4.4+, `tmux`, `ssh` (with X forwarding for gtkterm) |
+| FPGA PC | OpenOCD, RISC-V GDB, `sudo`, `gtkterm` + `xauth` (debug mode), `socat` (optional: automatic UART logs) |
+| SIM | `make`, `elf2hex`, OpenOCD, RISC-V GCC + GDB, a built Tri-SoC simulator (`bin/out`) |
+
+The FPGA PC can also be this PC: leave the IP blank when asked.
 
 ## Quick start
+
 ```bash
-git clone <this repo> && cd tri-soc-bringup
-./bringup.sh          # 1 = FPGA debug, 2 = FPGA sanity tests, 3 = SIM
+git clone <this repo> tri-soc-bringup && cd tri-soc-bringup
+./bringup.sh --check      # pick a mode; finds the tools and prints a PASS/FAIL table, starts nothing
+./bringup.sh              # the real thing
 ```
-Paths are **found for you**: the script searches PATH, what your shell shorthands do (`riscvmul`, `v24`, `hwmountnfs` are resolved to the real tool dir / script / mount command) and the usual tool folders, lists what it found with version and a one-line description, and you pick a number (or `o` to type another path, `s` to skip an optional one). It only asks for values that are missing or no longer work. The picks are saved to `bringup.conf` as absolute paths, followed by a PASS/FAIL path check.
-`./bringup.sh --reconfigure` searches and asks again, `--check` only checks.
 
-## FPGA mode
-Asked every run: **log folder**, **user@ip** (blank = this PC) and **password**. Only the last log folder is remembered; the IP and password never touch disk. The FPGA tools are searched on the FPGA PC right after login.
+Every FPGA run asks for: a **profile** (board settings, see [examples/profile.mc.example](examples/profile.mc.example)),
+the **log folder**, the FPGA PC as **user@ip**, and the **ssh password**. The IP and passwords are never saved.
 
-- **sudo**: asked only if the FPGA PC needs a password (a passwordless sudo is detected and nothing is asked). The password is checked before anything starts, so OpenOCD never stalls on a prompt. With a blank IP there is no login password at all.
-- **Start-up cleanup** (both FPGA modes, before anything starts): every OpenOCD on the FPGA PC is stopped, and so is every process holding the J-Link (USB `1366:`), the ports 3333/3334/4444/6666, or `/dev/ttyUSB*` / `/dev/ttyACM*` (old relays, gtkterm). Each kill goes to the screen and `status.log` (`CLEAN: killed …`). On a **shared** FPGA PC this also stops colleagues' sessions. `BRINGUP_NO_CLEAN=1 ./bringup.sh` skips it. If the J-Link or a port is still held afterwards, nothing starts.
-- **OpenOCD readiness**: "GDB port up" comes only from **this session's** `openocd.log` (`Listening on port 3333/3334`). A failure (`LIBUSB_ERROR_BUSY`, `No J-Link device found`, `Unsupported DTM version`, …) shows as `OPENOCD: failed - …`, never as a false "up" from a leftover server.
-- **tmux window**: OpenOCD on top, GDB cpu0 (:3333) | GDB cpu1 (:3334) below.
-- **Two gtkterm windows** (UART0 · I-Class, UART1 · C-Class): with `socat` on the FPGA PC they open on logging relays with port and baud preset from the profile, and everything is saved automatically as `uart0.log` / `uart1.log`. Without `socat` (or without ports in the profile) you set port/baud yourself and save by hand (next line).
-- **Only without socat - save the UART output before exiting**: in each gtkterm, *File > Save raw file* (or *Log > To file*) to the path the script prints (`.../uart0.log`, `.../uart1.log` on the FPGA PC).
-- **Exit everything**: `Ctrl-b Q` in tmux, or `Ctrl-b d` then type `quit`, or `./fpga.sh stop`. It collects the logs, closes gtkterm, OpenOCD, GDB, tmux and the ssh link, and deletes the temporary password file.
+To stop a running FPGA session: `Ctrl-b Q` inside tmux, `x` in the sanity menu, or `./bringup.sh stop`.
 
-Logs land in `<log folder>/fpga_session/<date-time>/`: `SUMMARY.txt`, `status.log`, `openocd.log`, `gdb_cpu0.log` / `gdb_cpu1.log` (screen record), `gdb_cpu0_clean.log` / `gdb_cpu1_clean.log` (commands + output only), your saved `uart0.log` / `uart1.log`, and `sanity/` (`report.txt`, `uart0_full.log`, `uart1_full.log`, UART text of failed tests only).
-Only the **newest 30 sessions** are kept (`KEEP_SESSIONS` in `lib.sh`); older ones are deleted at the next start. Scratch files and the run's folder on the FPGA PC are removed at exit.
+## Sanity tests
 
-## FPGA sanity mode (`./bringup.sh` -> 2)
-For a freshly programmed bitstream. Same login and tools as FPGA mode, but **no gtkterm**: the tool reads both UARTs itself.
-- **Profile (.mc)** (both FPGA modes): at start pick a profile from `profiles/*.mc`; `n` = new, `e<number>` = edit a field, `d<number>` = delete. It remembers the log folder, test-pack folder, UART ports + baud, UART TX addresses and whether the ports are checked, plus the tests ticked last time. The IP and passwords are still asked each run. Profiles are git-ignored; edit them freely.
-- **Window `sanity`**: test menu on the left, live `UART0 · I-Class` / `UART1 · C-Class` on the right. Window `status`: OpenOCD, `GDB I-Class :3333`, `GDB C-Class :3334`.
-- **UART setup** (asked at start): `1` **AUTO** · `2` manual · `3` as saved in the profile (the default once the ports are checked).
-  - **AUTO** is a sweep. It runs once OpenOCD and both GDBs are up, and the sanity window shows a live table per port (bytes, % readable, first text; `*` = readable).
-  - Every `/dev/ttyUSB*` / `/dev/ttyACM*` is read at once, baud by baud (the profile's first, then 115200 230400 460800 921600 57600 9600).
-  - In each baud step, the I-Class runs its beacon program alone for 4 s (`SCAN_WIN`), then the C-Class runs its own. The two hellos may print the same text, so they never run together.
-  - Beacons: `SCAN_ELF0` / `SCAN_ELF1` in the tests file (paths inside the pack), otherwise the ELFs of the first `both` test. Each is loaded once, and each step jumps to its entry.
-  - **No UART TX register is written** during AUTO: a store to an unreachable UART can hang a core.
-  - When both cores print readable text at one baud, the ports and baud are saved to the profile (`PORTS_OK=1`), the captures start, and the test menu opens.
-  - Table: `<session>/sanity/uart_scan.txt`. If the cores print at different bauds, it says so (built for different clocks).
-- **One shared UART** (profile `UART_MODE=single`; AUTO sets it when both cores print on one port): `both` tests run **one core at a time** (`SEQ_ORDER`, default C-Class then I-Class), with one report line per core (`hello36-C-Class`, `hello36-I-Class`). Debug mode then opens one relay and one gtkterm. Two-UART setups (`UART_MODE=dual`, the default, e.g. the gnr PC) are unchanged: both cores run together, two terminals.
-- **TX addresses**: `UART0_TX` / `UART1_TX` may be `none`, and the port check then skips that core. A TX write that answers `Cannot access memory` is disabled in the profile automatically.
-- **OpenOCD start check**: if a core won't halt (`Unable to halt` / `Examination failed`), or OpenOCD exits after printing "Listening", the run stops at once with `OPENOCD: failed - … reset or re-program the FPGA`. **No script can wake a hung hart.** Reset or re-program the FPGA, then run again.
-- **Menu**: numbers tick/untick, `a` run all, `r`/Enter run ticked, `n` untick all, `p` port check, `u` UART AUTO search (any time), `x` **EXIT** (closes OpenOCD, both GDBs, tmux and the ssh link; logs saved).
-  After `a`: *Exit and save everything? [Y/n]*. After ticked tests: *Exit? [y/N]* (Enter = back to the menu). During a test: `s` stop the test, `q` stop the run.
-- **Port check**: GDB :3333 writes `Port check: Hello World , Hart Id = 0` (I-Class) to the UART0 TX register, GDB :3334 writes `... Hart Id = 1` (C-Class) to UART1; the port that shows each text is that UART (swapped automatically if needed). Runs once, then remembered in the profile; `p` re-runs it.
-- **Tests file per profile**: profile key `TESTS` (e.g. `vcu118_36bit` → `sanity_36bit.tests`; empty = `sanity.tests`), so picking the profile picks the tests. `SANITY_TESTS=<path> ./bringup.sh` still overrides it for one run. The sanity start and the menu header show which file is in use.
-- **If sanity does not start** (no pack, wrong answer, OpenOCD failed …), the reason is written to `status.log` as `SANITY: could not start - …` and shown before the session continues. OpenOCD and GDB keep running, so fix it and run `./sanity.sh`.
-- **Tests** come from a local test pack described in `sanity.tests` (copy `sanity.tests.example`; git-ignored). Results: `<session>/sanity/report.txt` (one section per run), `uart0.log` / `uart1.log` (everything both UARTs printed, saved automatically), UART text of failed tests.
+Tests live in a plain-bash file in `local/` that only your team keeps. Each test is one `add_test` line:
 
-## SIM mode
-`./bringup.sh` -> 2, then: **1** interactive tmux run (SIM | OpenOCD | UART | GDB), **2** headless batch (compile, code.mem, run, optional save), **3** stop. Dump modes: UART only, `+trace`, `+trace +rtldump` (trace guard stops at `RESULT:`, a 20 GB VCD or low disk).
+```bash
+PACK_MARKER=hello_world     # a folder in your test pack, used to find the pack on the FPGA PC
 
-## Files
-`bringup.sh` menu · `fpga.sh` · `sanity.sh` sanity tests · `profiles.sh` .mc profiles · `sim.sh` · `lib.sh` / `fpga_common.sh` shared helpers · `sim_scripts/` code.mem and save helpers · `bringup.conf.example` sample config.
+#        id     title                        kind  folder       ELF core 0       ELF core 1
+add_test hello "Hello world on both cores"   both  hello_world  core0/hello.elf  core1/hello.elf \
+         "has:Hello World" "has:Hello World" 30
+#         rules UART0       rules UART1      seconds
+```
 
-## Frozen copy
-`~/Documents/bringup_frozen_20261113` is the version that passed `hello36` on the s2c PC (session 20261113-132938), before the per-profile `TESTS` key. See `FROZEN.txt` there to restore it. The confidential test pack is not in the copy.
+Check it without hardware, then run it from menu 2:
 
-## Long stress runs (hours, stopped by you)
-- When a run includes stress tests, the sanity tool asks once: `run for how many minutes each? (0 = until you stop it)`. The default is `STRESS_MINUTES` (10). This applies the same way to every stress test (`stress36`, `stress36_timer`, …).
-- With `0`, the I-alone and C-alone phases run as usual, then both cores run with **no time limit**. Every minute a progress line shows the time, the P and F counts and the KB so far.
-- **Every way of stopping is judged and saved:**
-  - `s` stops this test, `q` stops the run, `Ctrl-b Q` stops everything. Ctrl-b Q waits up to 30 s for the verdict first.
-  - The verdict uses the test's rules: no `F`/`FA:` line **and** at least one `P` gives PASS, otherwise FAIL.
-  - The report adds `stopped by you (…) after 2h41m`.
-- **Checkpoints every 5 min:** the new UART text is copied to `sanity/<test>_uart0_live.log` on this PC, with a `STRESS: …` line in `status.log`. If the ssh link drops, everything up to the last checkpoint is kept and the test is recorded as ERROR with the time.
-- **Keep the run alive:** switching desktop user is fine; **don't log out**, and don't suspend the PC. The ssh link has a 30 s keepalive.
-- **On a shared FPGA PC,** anyone who starts bringup (its cleanup stops every OpenOCD) or uses the J-Link ends your run.
+```bash
+./bringup.sh --check-tests local/my_team.tests
+```
+
+A run ends with a report in `<session>/sanity/report.txt`:
+
+```
+== run 1  2026-12-10 14:02:11  (all): hello mem_stress isa
+hello                              PASS       I-Class 'Hello World'  C-Class 'Hello World'
+mem_stress                         PASS       I-Class 1843 lines  C-Class 1790 lines - ran 30m00s
+isa_rv64ui-p-add                   PASS       C-Class tohost=0x1
+isa_rv64ui-p-sw                    FAIL       C-Class: tohost=0x7 (test case 3 failed)
+-- run 1 result: 3 passed, 1 failed/error, 0 skipped/aborted/incomplete
+```
+
+**Adding your own tests: [docs/writing-tests.md](docs/writing-tests.md)** covers test kinds, every rule, the
+settings a tests file can change, ready-made recipes and how to debug a failing test.
+
+## Command reference
+
+| Command | What it does |
+|---|---|
+| `./bringup.sh` | Menu: FPGA debug, FPGA sanity tests, SIM, FPGA debug evidence |
+| `./bringup.sh --check` | Tool and path check for the chosen mode only |
+| `./bringup.sh --reconfigure` | Search for and pick every tool path again |
+| `./bringup.sh --yes` | Do not ask before the start-up cleanup stops processes on the FPGA PC |
+| `./bringup.sh --check-tests FILE` | Validate a tests file offline |
+| `./bringup.sh sanity` | Open the sanity menu inside a running FPGA debug session |
+| `./bringup.sh stop` | Stop the running FPGA session (logs are collected first) |
+
+| Environment variable | Effect |
+|---|---|
+| `BRINGUP_ROOTS="/tools:4 /media:6"` | Extra `folder:depth` roots for the tool search (searched first) |
+| `BRINGUP_NO_CLEAN=1` | Skip the FPGA start-up cleanup entirely |
+| `BRINGUP_YES=1` | Same as `--yes` |
+| `SANITY_TESTS=/path/file.tests` | Use this tests file for one run, whatever the profile says |
+
+## Repository layout
+
+```
+bringup.sh               the only command you run
+lib/
+  common.sh              shared helpers: config, messages, session folders, tmux
+  finder.sh              tool search, picker and PASS/FAIL path check
+  fpga.sh                one FPGA session: login, sudo, cleanup, OpenOCD + GDB panes, stop
+  fpga_common.sh         FPGA state files, remote-command helpers, cleanup, OpenOCD verdict
+  profiles.sh            .mc profiles (per-board settings)
+  evidence.sh, .tcl      menu 4: debug-module evidence capture
+  sanity/                the sanity test engine (main, tests, rules, gdb, uart, runners, menu, check)
+sim/                     simulation: sim.sh plus code.mem / save / clean helpers
+examples/                templates for everything in local/
+docs/                    guides (start with writing-tests.md)
+local/                   YOUR files, git-ignored: bringup.conf, hosts/, profiles/, *.tests
+```
+
+## Glossary
+
+| Term | Meaning |
+|---|---|
+| core 0 | I-Class, hart 0, GDB port 3333, UART0 |
+| core 1 | C-Class, hart 1, GDB port 3334, UART1 |
+| FPGA PC | the machine the board's JTAG and UART cables are plugged into |
+| profile | `local/profiles/<name>.mc`: UART ports, baud, test pack, tests file, cores in the bitstream |
+| test pack | folder on the FPGA PC with your test ELFs (`SANITY_DIR` in the profile) |
+| tests file | `local/<name>.tests`: which ELFs to run and what their UARTs must print |
+| session folder | `<log folder>/fpga_session/<date-time>/` (or `sim_session/`): everything one run produced |
+| C-only bitstream | a single-core build (C-Class only); set `CORES=c` in the profile |
+
+## Documentation
+
+| Guide | For |
+|---|---|
+| [docs/writing-tests.md](docs/writing-tests.md) | Writing and debugging your own automated sanity tests |
+| [docs/fpga-session.md](docs/fpga-session.md) | FPGA debug and sanity sessions: login, sudo, cleanup, UARTs, logs, C-only bitstreams, evidence |
+| [docs/sim.md](docs/sim.md) | Simulation runs |
+| [docs/troubleshooting.md](docs/troubleshooting.md) | Common errors and what to do |
+| [docs/internals.md](docs/internals.md) | How the scripts fit together (for maintainers) |
+
+## License
+
+MIT, see [LICENSE](LICENSE).

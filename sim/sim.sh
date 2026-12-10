@@ -1,17 +1,25 @@
 #!/usr/bin/env bash
-# sim.sh - Tri-SoC simulation (path-portable port of the 'trisoc' tool + run_sim.sh).
-#   sim.sh          menu: 1 interactive (tmux: SIM | OpenOCD | UART | GDB), 2 headless batch, 3 stop
-#   sim.sh stop     stop sim, OpenOCD and the tmux session
-# All paths come from bringup.conf (see lib.sh). The log folder is asked every run; each run is logged in <folder>/sim_session/<date-time>/.
+# SPDX-License-Identifier: MIT
+#
+# sim/sim.sh - Tri-SoC simulation runs (started by ./bringup.sh -> 3).
+#
+#   sim.sh          menu: 1 interactive (tmux: SIM | OpenOCD | UART | GDB)  2 headless batch  3 stop  4 clean bin/
+#   sim.sh stop     stop the simulator, OpenOCD and the tmux session
+#   sim.sh _pane_*  internal: the programs of the tmux panes (this script re-enters itself)
+#
+# Paths come from local/bringup.conf (lib/finder.sh). The log folder is asked every run; each run is logged in
+# <log folder>/sim_session/<date-time>/. Helpers: sim/generate_codemem.sh, sim/save_sim.sh, sim/clean_bin.sh.
 set -u
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=lib.sh
-. "$HERE/lib.sh"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=lib/common.sh
+. "$ROOT/lib/common.sh"
+# shellcheck source=sim/sdk_common.sh
+. "$ROOT/sim/sdk_common.sh"
 load_conf
-export TRISOC_ROOT SDK_ROOT       # the helper scripts in sim_scripts/ read these (and RESULTS_DIR, set once the log folder is known)
+export TRISOC_ROOT SDK_ROOT       # the helper scripts read these (and RESULTS_DIR, set once the log folder is known)
 start_logging() { ask_log_root; export RESULTS_DIR="$SIM_RESULTS"; }
 export PATH="$SIM_TOOLS_PATH:$PATH"
-SELF=$(readlink -f "$0")
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
 
 SESSION=trisoc_sim
 SIM_TAG=trisoc_gdb_sim        # process name of the running simulator
@@ -19,6 +27,8 @@ RBB_PORT=10000                # simulator remote-bitbang JTAG port (OpenOCD conn
 VCD_LIMIT_GB=20               # guard stops the sim at this VCD size
 MIN_FREE_START_GB=40          # trace modes refuse to start below this much free disk
 MIN_FREE_RUN_GB=10            # guard stops the sim below this much free disk
+BATCH_MIN_FREE_GB=12          # batch refuses to start below this (code.mem + isoc/csoc.mem need ~9-13 GB)
+BATCH_TIMEOUT_DEFAULT=600     # default run-time limit of a batch run (seconds)
 RTL_DUMPS="crtl.dump irtl.dump irtl.time rtl*.dump"
 CORE=csoc; GDB_PORT=3334; ULOG=uart1_log; CORE_NAME=C-Class; ELF=""
 
@@ -30,16 +40,16 @@ set_core() {
 	esac
 	CORE=$1
 }
-load_env() { [ -f "$1/run.env" ] && . "$1/run.env"; }   # panes read the choices made at start
+load_env() {  # load_env <session folder>: panes read the choices made at start
+	# shellcheck disable=SC1091
+	[ -f "$1/run.env" ] && . "$1/run.env"
+}
 
 ask()        { local v; read -r -p "  $1 [$2]: " v; echo "${v:-$2}"; }                  # ask <question> <default>
 ask_yes()    { local v def=${2:-n}; read -r -p "  $1 [$([ "$def" = y ] && echo Y/n || echo y/N)]: " v; v=${v:-$def}; [[ $v =~ ^[Yy] ]]; }   # ask_yes <question> [y|n default]
 sim_alive()  { pgrep -f "^$SIM_TAG( |$)" >/dev/null; }
 size_gb()    { [ -f "$1" ] && echo $(( $(stat -c %s "$1") / 1073741824 )) || echo 0; }
-resolve_fp() {  # resolve_fp <program> <soc> -> SDK example folder of the program (empty if the SDK Makefile does not know it)
-	(cd "$SDK_EXAMPLES" && make -n --no-print-directory PROGRAM="$1" TARGET="$2" finish 2>/dev/null \
-		| grep "^cd " | head -1 | sed "s|^cd ||; s| &&.*||")
-}
+resolve_fp() { sdk_build_dir "$@"; }   # resolve_fp <program> <soc>: SDK example folder of the program (sim/sdk_common.sh)
 
 # ---- tmux pane programs (this script re-enters itself: sim.sh _pane_xxx <session-folder>) ----
 wait_port_pane() {  # <folder> <port> <seconds> <who>
@@ -165,7 +175,7 @@ choose_target() {  # $1 = "3" also offers isoc_csoc (batch only)
 	echo; echo "  target?   1) csoc (C-Class)   2) isoc (I-Class)${1:+   3) isoc_csoc}"
 	case "$(ask 'choose' 1)" in
 		1) TARGET=csoc ;; 2) TARGET=isoc ;;
-		3) [ -n "${1:-}" ] && TARGET=isoc_csoc || die "no target chosen" ;;
+		3) [ -n "${1:-}" ] || die "no target chosen"; TARGET=isoc_csoc ;;
 		*) die "no target chosen" ;;
 	esac
 }
@@ -185,7 +195,8 @@ do_run() {
 	ELF=""
 	if [ -n "$program" ]; then
 		fp=$(resolve_fp "$program" "$TARGET")
-		[ -n "$fp" ] && ELF="$SDK_EXAMPLES/$fp/output/$program.shakti" || say "program '$program' not found in the SDK Makefile - no ELF hint"
+		if [ -n "$fp" ]; then ELF="$SDK_EXAMPLES/$fp/output/$program.shakti"
+		else say "program '$program' not found in the SDK Makefile - no ELF hint"; fi
 	fi
 
 	local d; d=$(new_session "$SIM_LOGS" sim)
@@ -222,7 +233,7 @@ do_batch() {
 	tmux has-session -t "$SESSION" 2>/dev/null && die "interactive session '$SESSION' is running - stop it first: bash $SELF stop"
 	port_up $RBB_PORT && die "port $RBB_PORT in use - an old sim is running: bash $SELF stop"
 	[ -x "$SIM_OUT" ] || die "$SIM_OUT missing - build the sim first"
-	[ "$(free_gb)" -ge 12 ] || die "only $(free_gb) GB free - code.mem + isoc/csoc.mem need ~9-13 GB"
+	[ "$(free_gb)" -ge "$BATCH_MIN_FREE_GB" ] || die "only $(free_gb) GB free - need $BATCH_MIN_FREE_GB GB (code.mem + isoc/csoc.mem need ~9-13 GB)"
 
 	local TARGET SIM_ARGS_SEL TRACE program tag timeout dosave=0 force=0 keepmem=0 dostop="RESULT:" compile=1
 	start_logging
@@ -230,9 +241,9 @@ do_batch() {
 	[ -n "$program" ] || die "program name required"
 	choose_target 3
 	tag=$(ask "tag for the saved folder (blank = none)" "")
-	timeout=$(ask "run time limit in seconds" 600)
+	timeout=$(ask "run time limit in seconds" "$BATCH_TIMEOUT_DEFAULT")
 	dostop=$(ask "stop 2 s after this text appears on the UART" "RESULT:")
-	ask_yes "compile the program first (make software)?" y && compile=1 || compile=0
+	compile=0; ask_yes "compile the program first (make software)?" y && compile=1
 	ask_yes "save results with save_sim.sh afterwards?" && dosave=1
 	if [ $dosave = 1 ]; then
 		ask_yes "overwrite the saved folder if it already exists?" && force=1
@@ -294,7 +305,7 @@ do_batch() {
 	if [ -n "$reason" ]; then stop_sim "$d" "$reason"; else status "$d" "BATCH: sim exited on its own"; fi
 	local u; for u in uart0_log uart1_log; do [ -f "$BIN_DIR/$u" ] && cp "$BIN_DIR/$u" "$d/${u%_log}.log"; done
 	collect_dumps "$d"
-	echo "──────── $ulog ────────"; cat "$BIN_DIR/$ulog" 2>/dev/null; echo "────────────────────────"
+	echo "-------- $ulog --------"; cat "$BIN_DIR/$ulog" 2>/dev/null; echo "------------------------"
 	status "$d" "BATCH: done ($reason)"
 
 	if [ $dosave = 1 ]; then
@@ -321,7 +332,14 @@ do_stop() {
 	sleep 1
 	local p; for p in $RBB_PORT 3333 3334; do port_up "$p" && say "WARNING: port $p still in use (another process owns it)"; done
 	if [ -d "$d" ] && { [ -f "$VCD" ] || compgen -G "$BIN_DIR/*rtl*.dump" >/dev/null; }; then collect_dumps "$d"; say "dumps moved to $d"; fi
-	say "free space: cd $BIN_DIR && rm -f crtl.dump irtl.dump rtl*.dump irtl.time logs/vlt_dump.vcd"
+	say "free disk space: menu 4 (clean bin/) removes the .mem files, dumps and the VCD"
+}
+
+# ---- 4. clean bin/ ----
+do_clean() {
+	sim_alive && die "the simulator is running - stop it first (menu 3)"
+	ask_yes "delete code.mem, *.mem, RTL dumps, UART logs and the VCD in $BIN_DIR?" || return 0
+	bash "$SIM_SCRIPTS_DIR/clean_bin.sh"
 }
 
 # ---- menu / dispatch ----
@@ -330,8 +348,9 @@ menu() {
 	echo "    1) Interactive run (tmux: SIM | OpenOCD | UART | GDB)"
 	echo "    2) Headless batch (compile -> code.mem -> run -> log -> optional save)"
 	echo "    3) Stop everything"
+	echo "    4) Clean bin/ (delete the .mem files, dumps and VCD of earlier runs)"
 	case "$(ask 'choose' 1)" in
-		1) do_run ;; 2) do_batch ;; 3) do_stop ;; *) die "no valid choice" ;;
+		1) do_run ;; 2) do_batch ;; 3) do_stop ;; 4) do_clean ;; *) die "no valid choice" ;;
 	esac
 }
 
@@ -343,6 +362,6 @@ case "${1:-menu}" in
 	_pane_uart) pane_uart "$2" ;;
 	_pane_gdb)  pane_gdb  "$2" ;;
 	_guard)     guard     "$2" ;;
-	-h|--help)  sed -n '2,5p' "$0" ;;
+	-h|--help)  sed -n '4,11p' "$0" | sed 's/^# \{0,1\}//' ;;
 	*)          die "unknown command $1 (menu | stop)" ;;
 esac

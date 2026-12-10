@@ -1,17 +1,19 @@
-bringup.conf
-bringup.conf.broken
-.claude/
+# Everything machine- or lab-specific lives in local/ and never leaves your PC:
+# bringup.conf, hosts/, profiles/ and your *.tests files (they name your test binaries).
+local/
+
+# Session logs and scratch files
 bringup_logs/
 *.log
 *.part
-.mcp.json
-# confidential test pack and its local definitions - never commit
-tst_export_vcu_118/
-sanity.tests
-sanity.conf
-sanity_runs/
+
+# Test binaries and test packs never belong in this repo
 *.shakti
-sanity.uart
-profiles/
-# per-bitstream test lists (name the confidential test binaries)
-sanity_*.tests
+*.elf
+tst_export_*/
+
+# Editor / tool folders
+.claude/
+.mcp.json
+.idea/
+.vscode/

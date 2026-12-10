@@ -1,0 +1,22 @@
+# local/bringup.conf - what ./bringup.sh saves after it found your tools. You normally never write this by hand:
+# the script searches, lists the candidates and you pick one. All values are absolute paths.
+# NONE = an optional value you skipped on purpose. Edit a line by hand, or run ./bringup.sh --reconfigure.
+#
+# FPGA values are paths ON THE FPGA PC. They are also kept per FPGA PC in local/hosts/<user@host>.conf,
+# so switching between FPGA PCs asks nothing (see examples/host.conf.example).
+FPGA_OPENOCD_BIN=/opt/openocd/bin/openocd
+FPGA_OPENOCD_CFG=/opt/openocd/bin/tri_soc_jtag.cfg
+FPGA_GDB_BIN=/opt/riscv/bin/riscv64-unknown-elf-gdb
+FPGA_ENV_SCRIPT=NONE
+FPGA_MOUNT_CMD=NONE
+# SIM values are paths on THIS PC
+TRISOC_ROOT=/home/me/work/trisoc
+SDK_ROOT=/home/me/work/trisoc_sdk
+SIM_OCD_CFG=/home/me/work/trisoc_sdk/bsp/third_party/shakti_ocd.cfg
+SIM_GCC=/opt/riscv/bin/riscv64-unknown-elf-gcc
+SIM_ELF2HEX=/opt/riscv/bin/elf2hex
+SIM_OPENOCD=/opt/openocd/bin/openocd
+SIM_GDB=/opt/riscv/bin/riscv64-unknown-elf-gdb
+# last log folder, offered as the default next time (the folder is asked every run)
+LAST_LOG_ROOT=/home/me/bringup_logs
+# The FPGA PC's IP and the passwords are asked every run and are never stored anywhere.

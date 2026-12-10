@@ -1,0 +1,68 @@
+# sanity.tests.example - a starting point for your own automated sanity tests.
+#
+#   cp examples/sanity.tests.example local/my_team.tests      # local/ is git-ignored
+#   ./bringup.sh --check-tests local/my_team.tests            # check it offline, no hardware needed
+#   then set TESTS=my_team.tests in your profile (local/profiles/<name>.mc)
+#
+# The full guide is docs/writing-tests.md. Quick reference:
+#
+#   add_test <id> <title> <kind> <folder> <ELF core 0> <ELF core 1> <rules UART0> <rules UART1> <seconds> [rules both]
+#
+#   core 0 = I-Class = GDB :3333 = UART0        core 1 = C-Class = GDB :3334 = UART1
+#   folder    relative to the test pack (SANITY_DIR in the profile); ELFs are relative to <folder>
+#             leave an ELF "" and that core does not run
+#   kind      both    load both ELFs, run them together, judge each UART; ends early once every has/min rule is met
+#             stress  core 0 alone ST_FIRST s -> stopped -> core 1 alone ST_SECOND s -> core 0 restarted -> both run on
+#             batch   the ELF fields are FOLDERS; every BATCH_GLOB file runs alone; done when its UART goes quiet
+#             auto    one ELF (core-0 field); the core is picked from the ELF entry address (CORE0/1_ENTRY_RX)
+#   rules     joined with ;   (regexes are grep -E, matched line by line)
+#             has:RX  none:RX  count=N:RX  min=N:RX  progress=N:RX  tag:RX  tohost=N
+#   seconds   time limit (stress: total run time; the stress length you type at run time wins)
+#
+# This file is plain bash: variables, comments and line continuations (\) work as usual.
+
+# REQUIRED: a folder name inside your test pack. bringup looks for it to find the pack on the FPGA PC.
+PACK_MARKER=hello_world
+
+# Optional settings (defaults in lib/sanity/tests.sh)
+STRESS_MINUTES=30          # default answer to "minutes per stress test?"
+RUN_SECS=$((STRESS_MINUTES * 60))   # recompute after changing STRESS_MINUTES
+PROGRESS_MIN=25            # a stress run shorter than this that misses only progress= rules is INCOMPLETE
+FAILTXT='^(FAIL|F|FA:)'    # a variable keeps long rules readable
+
+# 1) Both cores print a greeting once. Ends as soon as both lines are seen.
+add_test hello "Hello world on both cores" both hello_world \
+    core0/hello.elf core1/hello.elf \
+    "has:Hello World" "has:Hello World" 30
+
+# 2) Peripheral smoke test on core 0 only: exact read-back values, and no error line.
+add_test periph_i "Peripheral read-back (I-Class)" both peripherals \
+    core0/periph.elf "" \
+    "has:^GPIO Read Back :5a$;has:^I2C Read Back :a5$;none:$FAILTXT" "" 60
+
+# 3) Long memory stress: no failure line on either core, and at least one pass line overall.
+#    progress= turns "no P line yet" into INCOMPLETE (not FAIL) when you stop it early.
+add_test mem_stress "Memory stress, core 0 stopped and restarted" stress mem_stress \
+    core0/stress.elf core1/stress.elf \
+    "none:$FAILTXT;progress=1:^P$" "none:$FAILTXT;progress=1:^P$" "$RUN_SECS"
+
+# 4) riscv-tests: every binary in a folder runs alone; PASS when the tohost word equals 1.
+add_test isa "riscv-tests ISA suite" batch riscv_tests \
+    rv64_core0 rv64_core1 \
+    "tohost=1" "tohost=1" "$BATCH_TIMEOUT"
+
+# 5) One ELF whose core is decided by its entry address (handy when a pack mixes both cores).
+add_test accel "Accelerator demo (core from the ELF)" auto accel \
+    accel_demo.elf "" \
+    "has:^PASS$;none:$FAILTXT" "" 120
+
+# 6) Shared UART (profile UART_MODE=single): tag: picks each core's own lines out of the one capture.
+#    The 10th field holds rules on the text of both UARTs together.
+add_test stress_tagged "Stress on a shared UART" stress mem_stress \
+    core0/stress.elf core1/stress.elf \
+    "tag:^[WR] [89ab];none:$FAILTXT" "tag:^[WR] [c-f];none:$FAILTXT" "$RUN_SECS" \
+    "progress=1:^P$"
+
+# UART AUTO search beacons (start menu 1, or u in the test menu). Default: the ELFs of the first 'both' test.
+# SCAN_ELF0=hello_world/core0/hello.elf
+# SCAN_ELF1=hello_world/core1/hello.elf

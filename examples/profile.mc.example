@@ -1,0 +1,17 @@
+# local/profiles/<name>.mc - one profile per board / bitstream family. Pick it at the start of every FPGA run.
+# Plain KEY=value (bash syntax). Edit by hand or from the profile menu (e<number>). Never holds an IP or a password.
+LOG_ROOT=/home/me/bringup_logs           # where the dated session folders go (this PC)
+SANITY_DIR=/home/fpga/test_pack          # the test pack on the FPGA PC (found and saved for you on first use)
+TESTS=my_team.tests                      # tests file in local/ (or an absolute path); empty = local/sanity.tests
+CORES=both                               # both = I-Class + C-Class; c = C-Class only (single-core bitstream)
+CORE_ID=auto                             # CORES=c only: hart the C-Class answers on (auto = probe 0, then 1)
+UART0=/dev/ttyUSB1                       # UART0 = core 0 (I-Class) on the FPGA PC
+UART1=/dev/ttyUSB2                       # UART1 = core 1 (C-Class)
+BAUD=115200
+UART_MODE=dual                           # dual = one UART per core; single = both cores share one UART
+UART0_TX=0x100004                        # UART0 transmit register (used by the port check); none = skip
+UART1_TX=0x100104                        # UART1 transmit register; none = skip
+PORTS_OK=0                               # 1 = the port check confirmed UART0/UART1 (set for you)
+DEFAULT_TESTS=''                         # test ids ticked at start (space separated; empty = all)
+EV_IMG_TEST=''                           # menu 4: image under test on the FPGA PC (.pdi/.bit)
+EV_IMG_BASE=''                           # menu 4: known-good image for the baseline (optional)

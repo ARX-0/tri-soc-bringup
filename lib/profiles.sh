@@ -1,19 +1,29 @@
 #!/usr/bin/env bash
-# profiles.sh - memory configuration (.mc) profiles: the settings you would otherwise type every time.
-# A profile is a plain KEY=value file in profiles/<name>.mc (git-ignored). Source this file after lib.sh.
-# It never holds the FPGA PC's IP or any password: those are asked every run.
+# SPDX-License-Identifier: MIT
+# shellcheck disable=SC2034  # library: its globals are used by the scripts that source it
+#
+# lib/profiles.sh - .mc profiles: the per-board settings you would otherwise type every run.
+# A profile is a plain KEY=value file in local/profiles/<name>.mc (git-ignored); edit it by hand or from
+# the profile menu. It never holds the FPGA PC's IP or a password: those are asked every run.
+# Source this file after lib/common.sh.
+#
+# Provides: profile_defaults, profile_load, profile_save, profile_edit, pick_profile (sets PROFILE)
 
-PROFILE_DIR="$HERE/profiles"
-PROFILE_KEYS="LOG_ROOT SANITY_DIR TESTS UART0 UART1 BAUD UART_MODE UART0_TX UART1_TX PORTS_OK DEFAULT_TESTS"
+PROFILE_KEYS="LOG_ROOT SANITY_DIR TESTS CORES CORE_ID UART0 UART1 BAUD UART_MODE UART0_TX UART1_TX PORTS_OK DEFAULT_TESTS EV_IMG_TEST EV_IMG_BASE"
+CORES_PROFILE=""        # when set, profile_save writes this CORES value instead of the session's (see same_hart_check)
 
 profile_defaults() {
 	LOG_ROOT=""; SANITY_DIR=""; UART0=""; UART1=""; BAUD=115200
-	TESTS=""               # sanity tests file in the bringup folder (empty = sanity.tests); SANITY_TESTS=<path> overrides it
+	TESTS=""               # sanity tests file, relative to local/ or absolute (empty = local/sanity.tests); SANITY_TESTS=<path> overrides it
 	UART_MODE=dual         # dual = each core has its own UART (cores run together); single = one shared UART (cores run one after another)
 	UART0_TX=0x100004      # UART0 transmit register (I-Class side), used by the port check
 	UART1_TX=0x100104      # UART1 transmit register (C-Class side)
 	PORTS_OK=0             # 1 = the port check confirmed which ttyUSB is UART0 / UART1
 	DEFAULT_TESTS=""       # test ids ticked at start (empty = all)
+	CORES=both             # both = I-Class (GDB :3333) + C-Class (:3334); c = C-Class only (single-core bitstream, GDB :3334)
+	EV_IMG_TEST=""         # menu 4 (debug evidence): image under test on the FPGA PC (.pdi/.bit), programmed by you
+	EV_IMG_BASE=""         # menu 4: known-good image for the side-by-side baseline (optional)
+	CORE_ID=auto           # CORES=c: hart index the C-Class answers on (auto = probe 0, then 1, and save the one that works)
 }
 
 profile_load() {  # profile_load <file>
@@ -24,29 +34,21 @@ profile_load() {  # profile_load <file>
 }
 
 profile_save() {  # profile_save <file>
-	local k
+	local k CORES=${CORES_PROFILE:-$CORES}     # local shadow: ${!k} below sees the value to save
 	{
-		echo "# bringup memory configuration profile - edit freely; never holds the IP or a password"
+		echo "# bringup profile - edit freely; never holds the IP or a password (see examples/profile.mc.example)"
 		for k in $PROFILE_KEYS; do printf '%s=%q\n' "$k" "${!k}"; done
 	} > "$1"
-}
-
-profile_seed() {  # first profile: take what earlier versions already remembered
-	profile_defaults
-	local SAN_UART0="" SAN_UART1="" SAN_BAUD=""
-	# shellcheck disable=SC1091
-	[ -f "$HERE/sanity.uart" ] && . "$HERE/sanity.uart"
-	UART0=$SAN_UART0; UART1=$SAN_UART1; BAUD=${SAN_BAUD:-115200}
-	SANITY_DIR=$(sed -n 's/^SANITY_DIR=//p' "$HERE/sanity.conf" 2>/dev/null | head -n 1)
-	SANITY_DIR=$(eval echo "$SANITY_DIR")
-	LOG_ROOT=${LAST_LOG_ROOT:-}
-	profile_save "$1"
 }
 
 PROFILE_FIELDS=(
 "LOG_ROOT|log folder (this PC)"
 "SANITY_DIR|test pack folder (on the FPGA PC)"
-"TESTS|sanity tests file (in the bringup folder; empty = sanity.tests)"
+"TESTS|sanity tests file (in local/, or an absolute path; empty = sanity.tests)"
+"CORES|cores in the bitstream (both = I-Class + C-Class; c = C-Class only)"
+"CORE_ID|C-Class hart index for CORES=c (auto, 0 or 1)"
+"EV_IMG_TEST|evidence: image under test on the FPGA PC (.pdi/.bit)"
+"EV_IMG_BASE|evidence: known-good baseline image on the FPGA PC (.pdi/.bit)"
 "UART0|UART0 port - I-Class (hart 0)"
 "UART1|UART1 port - C-Class (hart 1)"
 "BAUD|baud"
@@ -76,6 +78,9 @@ profile_edit() {  # profile_edit <file>: pick a field by number, type the new va
 			BAUD)              [[ $v =~ ^[0-9]+$ ]] || { echo "  baud must be a number"; continue; } ;;
 			UART0_TX|UART1_TX) [[ $v =~ ^(0x[0-9a-fA-F]+|none)$ ]] || { echo "  use a hex address like 0x100004, or none (skip this core in the port check)"; continue; } ;;
 			PORTS_OK)          [[ $v == 0 || $v == 1 ]] || { echo "  0 or 1"; continue; } ;;
+			CORES)             [[ $v == both || $v == c ]] || { echo "  both or c"; continue; } ;;
+			CORE_ID)           [[ $v == auto || $v == 0 || $v == 1 ]] || { echo "  auto, 0 or 1"; continue; } ;;
+			EV_IMG_TEST|EV_IMG_BASE) [[ $v =~ \.(pdi|bit)$ ]] || { echo "  a .pdi or .bit file path on the FPGA PC"; continue; } ;;
 			LOG_ROOT)          v=${v/#\~/$HOME} ;;
 		esac
 		printf -v "$k" '%s' "$v"
@@ -90,15 +95,20 @@ pick_profile() {  # sets PROFILE (path of the chosen .mc file)
 	while :; do
 		mapfile -t files < <(ls -1 "$PROFILE_DIR"/*.mc 2>/dev/null)
 		if [ "${#files[@]}" -eq 0 ]; then
-			profile_seed "$PROFILE_DIR/default.mc"
+			profile_defaults; profile_save "$PROFILE_DIR/default.mc"
 			files=("$PROFILE_DIR/default.mc")
-			say "created profiles/default.mc from your earlier settings"
+			say "created local/profiles/default.mc - e1 edits it"
 		fi
-		echo; echo "  Configuration profiles (bringup/profiles/*.mc):"
+		echo; echo "  Profiles (local/profiles/*.mc):"
 		for i in "${!files[@]}"; do
 			f=${files[i]}; profile_load "$f"
-			printf '    %d) %-14s tests %s  UART0 %s / UART1 %s @%s  %s UART  ports %s  log: %s\n' $((i + 1)) "$(basename "$f" .mc)" \
-				"${TESTS:-sanity.tests}" "${UART0:-?}" "${UART1:-?}" "$BAUD" "${UART_MODE:-dual}" "$([ "$PORTS_OK" = 1 ] && echo checked || echo 'not checked')" "${LOG_ROOT:-?}"
+			if [ "${CORES:-both}" = c ]; then
+				printf '    %d) %-14s tests %s  C-CLASS ONLY (hart %s)  UART %s @%s  log: %s\n' $((i + 1)) "$(basename "$f" .mc)" \
+					"${TESTS:-sanity.tests}" "${CORE_ID:-auto}" "${UART1:-?}" "$BAUD" "${LOG_ROOT:-?}"
+			else
+				printf '    %d) %-14s tests %s  UART0 %s / UART1 %s @%s  %s UART  ports %s  log: %s\n' $((i + 1)) "$(basename "$f" .mc)" \
+					"${TESTS:-sanity.tests}" "${UART0:-?}" "${UART1:-?}" "$BAUD" "${UART_MODE:-dual}" "$([ "$PORTS_OK" = 1 ] && echo checked || echo 'not checked')" "${LOG_ROOT:-?}"
+			fi
 		done
 		echo "    n) new profile    e<number>) edit a profile    d<number>) delete a profile"
 		read -r -p "  choose [1]: " ans || die "input closed"
