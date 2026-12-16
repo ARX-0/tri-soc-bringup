@@ -2,6 +2,13 @@
 
 Work in progress: the project is being rewritten step by step. This README covers only what is done and ready to test.
 
+## Target: VCU118 on the gnr PC
+
+- **Program the bitstream yourself first:** load the `.bit` in Vivado Hardware Manager on the gnr PC, then run `./bringup.sh`. The tool does not program the FPGA.
+- **JTAG:** Vivado's `hw_server` / `cs_server` hold the VCU118 USB-JTAG. The start-up cleanup stops them (with every OpenOCD and anything holding ports 3333/3334/4444/6666 or the UARTs), so OpenOCD can open the cable. Each kill is printed and written to `status.log`. `BRINGUP_NO_CLEAN=1` skips the cleanup.
+- **Tool paths:** OpenOCD, its `.cfg` (e.g. `openocd_bscan2e.cfg`) and the RISC-V GDB on the gnr PC are found or asked once, then saved in `bringup.conf`. `./bringup.sh --reconfigure` asks again.
+- **Two UARTs:** UART0 = I-Class, UART1 = C-Class, both cores run together. If both cores print on one port, the AUTO search warns instead of continuing.
+
 ## Step 1: ssh login from a profile
 
 Pick a profile and the tool logs in to the FPGA PC by itself. ssh and sudo don't ask for a password, and the login is reused by every window of the session.
@@ -17,7 +24,7 @@ tri-soc-testing/
 └── .claude/settings.json            blocks Claude from reading or editing .config/credentials/  (committed)
 ```
 
-The login file name must match the profile name: `profiles/s2c.mc` → `.config/credentials/s2c.env`.
+The login file name must match the profile name: `profiles/vcu118.mc` → `.config/credentials/vcu118.env`.
 
 ### 1. Create the profile
 

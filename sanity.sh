@@ -34,7 +34,6 @@ TOHOST_POLL=3         # tohost rule: how often the core is stopped to read its t
 QUIET_SECS=5          # batch: a binary is done once its UART printed something and then nothing new for this long
 EARLY_GRACE=3         # seconds to keep listening after all expected text was seen
 BAUDS="9600 19200 57600 115200 230400 460800 921600"
-SEQ_ORDER="1 0"       # single-UART mode: order the cores run in (1 = C-Class, 0 = I-Class); the tests file may change it
 T_ID=(); T_TITLE=(); T_KIND=(); T_DIR=(); T_E0=(); T_E1=(); T_R0=(); T_R1=(); T_SECS=(); T_RA=()
 # add_test <id> <title> <both|stress|batch> <folder> <I-Class ELF or folder> <C-Class ELF or folder> <rules UART0> <rules UART1> <seconds> [rules on both UARTs together]
 add_test() { T_ID+=("$1"); T_TITLE+=("$2"); T_KIND+=("$3"); T_DIR+=("$4"); T_E0+=("$5"); T_E1+=("$6"); T_R0+=("$7"); T_R1+=("$8"); T_SECS+=("$9"); T_RA+=("${10:-}"); }
@@ -408,21 +407,13 @@ run_pair() {  # run_pair <name> <e0|''> <e1|''> <rules0> <rules1> <seconds> [ret
 rcount() {  # rcount <capture name> <offset> <regex>: matching lines after offset, counted on the FPGA PC
 	local n; n=$(target_sh "tail -c +$(( $2 + 1 )) '$RLOG/sanity/$1.cap' 2>/dev/null | tr -d '\r' | grep -acE '$3'" | tr -dc 0-9); echo "${n:-0}"
 }
-stress_counts() {  # extra text for the progress line: P / F lines and size so far (one block with a shared UART)
-	local el=$(( $(date +%s) - ST_T0 )) b
-	b=$(( $(cap_size uart0) - ST_O0 ))
-	if single_uart; then
-		printf '   P:%s F:%s  %s KB  (s = stop and judge)' "$(rcount "$U0CAP" "$ST_O0" '^P$')" "$(rcount "$U0CAP" "$ST_O0" '^(F|FA:)')" "$(( b / 1024 ))"
-	else
-		printf '   UART0 P:%s F:%s   UART1 P:%s F:%s  (s = stop and judge)' "$(rcount "$U0CAP" "$ST_O0" '^P$')" "$(rcount "$U0CAP" "$ST_O0" '^(F|FA:)')" \
-			"$(rcount "$U1CAP" "$ST_O1" '^P$')" "$(rcount "$U1CAP" "$ST_O1" '^(F|FA:)')"
-	fi
-	: "$el"
+stress_counts() {  # extra text for the progress line: P / F lines per UART so far
+	printf '   UART0 P:%s F:%s   UART1 P:%s F:%s  (s = stop and judge)' "$(rcount "$U0CAP" "$ST_O0" '^P$')" "$(rcount "$U0CAP" "$ST_O0" '^(F|FA:)')" \
+		"$(rcount "$U1CAP" "$ST_O1" '^P$')" "$(rcount "$U1CAP" "$ST_O1" '^(F|FA:)')"
 }
 stress_ckpt() {  # every 5 min: copy the new part of the capture(s) to this PC and log the counts (survives a lost link)
 	local u n
 	for u in uart0 uart1; do
-		[ "$u" = uart1 ] && single_uart && continue
 		n=$(cap_size "$u"); local var=CK_${u}; local from=${!var:-$([ "$u" = uart0 ] && echo "$ST_O0" || echo "$ST_O1")}
 		[ "$n" -gt "$from" ] && cap_from "$u" "$from" >> "$OUT/${WLABEL}_${u}_live.log" && printf -v "$var" '%s' "$n"
 	done
@@ -435,7 +426,7 @@ run_stress() {  # run_stress <name> <e0> <e1> <rules0> <rules1> <total seconds, 
 	load_both "$name" "$e0" "$e1" || { gdb_halt "$G0"; gdb_halt "$G1"; return; }
 	o0=$(cap_size uart0); o1=$(cap_size uart1)
 	ST_O0=$o0; ST_O1=$o1; ST_T0=$t0; ST_TOTAL=$secs; PROG_FN=stress_counts; CKPT_FN=stress_ckpt; CK_uart0=""; CK_uart1=""
-	: > "$OUT/${name}_uart0_live.log"; single_uart || : > "$OUT/${name}_uart1_live.log"
+	: > "$OUT/${name}_uart0_live.log"; : > "$OUT/${name}_uart1_live.log"
 	[ "$secs" = 0 ] && say "$name runs until you stop it: s = stop and judge this test, q = stop the run, Ctrl-b Q = stop everything (all judged and saved)"
 	[ -n "$e0" ] && gdb_cont "$G0"
 	waitfor "$ST_FIRST" || rc=$?
@@ -483,19 +474,6 @@ run_batch() {  # run_batch <id> <base> <folder core0> <folder core1> <rules0> <r
 	[ $any = 1 ] || [ -n "$d0$d1" ] || record "$id" ERROR "no binary folders named in sanity.tests"
 }
 
-single_uart() { [ "${UART_MODE:-dual}" = single ] || [ "$UART0" = "$UART1" ]; }
-run_seq() {  # run_seq <name> <e0> <e1> <rules0> <rules1> <seconds>: single UART - one core at a time, each judged on its own text
-	local name=$1 e0=$2 e1=$3 r0=$4 r1=$5 secs=$6 c
-	for c in $SEQ_ORDER; do
-		[ "$STOP_ALL" = 1 ] && { record "$name-$(cname "$c")" SKIPPED "run stopped"; continue; }
-		if [ "$c" = 1 ] && [ -n "$e1" ]; then
-			say "$name: C-Class alone (single UART)"; run_pair "$name-C-Class" "" "$e1" "" "$r1" "$secs"
-		elif [ "$c" = 0 ] && [ -n "$e0" ]; then
-			say "$name: I-Class alone (single UART)"; run_pair "$name-I-Class" "$e0" "" "$r0" "" "$secs"
-		fi
-	done
-}
-
 run_test() {  # run_test <index in the T_ arrays>
 	local i=$1 id=${T_ID[i]} base e0="" e1="" p
 	CUR_TEST=$id
@@ -509,12 +487,8 @@ run_test() {  # run_test <index in the T_ arrays>
 		[ -z "$p" ] || elf_ok "$p" || { record "$id" ERROR "ELF not found on the FPGA PC: $p"; return; }
 	done
 	case ${T_KIND[i]} in
-		both)   if single_uart; then
-		            [ -n "${T_RA[i]}" ] && say "$id: rules on both UARTs together are skipped in single-UART mode"
-		            run_seq "$id" "$e0" "$e1" "${T_R0[i]}" "${T_R1[i]}" "${T_SECS[i]}"
-		        else PAIR_RA=${T_RA[i]}; run_pair "$id" "$e0" "$e1" "${T_R0[i]}" "${T_R1[i]}" "${T_SECS[i]}"; PAIR_RA=""; fi ;;
-		stress) single_uart && echo "  note: single UART - the stress rules count lines from both cores" >> "$REPORT"
-		        run_stress "$id" "$e0" "$e1" "${T_R0[i]}" "${T_R1[i]}" "${STRESS_RUN_SECS:-${T_SECS[i]}}" "${T_RA[i]}" ;;
+		both)   PAIR_RA=${T_RA[i]}; run_pair "$id" "$e0" "$e1" "${T_R0[i]}" "${T_R1[i]}" "${T_SECS[i]}"; PAIR_RA="" ;;
+		stress) run_stress "$id" "$e0" "$e1" "${T_R0[i]}" "${T_R1[i]}" "${STRESS_RUN_SECS:-${T_SECS[i]}}" "${T_RA[i]}" ;;
 		*)      record "$id" ERROR "unknown test kind '${T_KIND[i]}' (both | stress | batch)" ;;
 	esac
 }
@@ -534,13 +508,13 @@ make_portcheck_files() {  # portcheck0.gdb / portcheck1.gdb on the FPGA PC: writ
 	done
 }
 
-# ---- the two serial captures (cap0 = port picked as UART0, cap1 = UART1; one capture when both are the same port) ----
+# ---- the two serial captures (cap0 = port picked as UART0, cap1 = UART1; the VCU118 build has two UARTs) ----
 start_caps() {
 	local cap dev
 	U0CAP=cap0; U1CAP=cap1
+	[ "$UART0" != "$UART1" ] || die "UART0 and UART1 must be different ports"
 	for cap in 0 1; do
 		dev=$UART0; [ "$cap" = 1 ] && dev=$UART1
-		if [ "$cap" = 1 ] && [ "$UART1" = "$UART0" ]; then U1CAP=cap0; target_sh "rm -f $RDIR/cap_uart1.pid"; continue; fi
 		target_bg "echo \$\$ > $RDIR/cap_uart$cap.pid; ${ASKPASS_ENV}exec sudo $SUDO_A sh -c 'stty -F $dev $BAUD raw -echo -hupcl cs8 -parenb -cstopb -crtscts clocal && exec cat $dev' >> '$RLOG/sanity/cap$cap.cap' 2>> '$RLOG/sanity/cap$cap.err'"
 	done
 	sleep 2
@@ -658,11 +632,13 @@ auto_uart() {
 	if [ -n "$ip" ] && [ -n "$cp" ] && [ "$ib" != "$cb" ]; then
 		UART0=$ip; UART1=$cp; BAUD=$ib; PORTS_OK=0
 		record portcheck WARN "AUTO: I-Class on $UART0 @$ib, C-Class on $UART1 @$cb - built for different clocks; BAUD = $ib (I-Class). Rebuild one, or run the C-Class at $cb (sanity/uart_scan.txt)"
+	elif [ -n "$ip" ] && [ "$ip" = "$cp" ]; then
+		UART0=$ip; BAUD=$ib; PORTS_OK=0
+		for t in "${SPORTS[@]}"; do [ "$t" != "$UART0" ] && { UART1=$t; break; }; done
+		record portcheck WARN "AUTO: both cores print on $ip @$ib - VCU118 build expects two UARTs; check the bitstream / ports (UART1 left at $UART1, sanity/uart_scan.txt)"
 	elif [ -n "$ip" ] && [ -n "$cp" ]; then
 		UART0=$ip; UART1=$cp; BAUD=$ib; PORTS_OK=1
-		t="UART0 (I-Class) = $UART0, UART1 (C-Class) = $UART1 @$BAUD"
-		[ "$UART0" = "$UART1" ] && { UART_MODE=single; : > "$SD/.single_uart"; t+=" - ONE shared UART: profile set to UART_MODE=single (cores run one after another)"; }
-		record portcheck AUTO "$t (sanity/uart_scan.txt)"
+		record portcheck AUTO "UART0 (I-Class) = $UART0, UART1 (C-Class) = $UART1 @$BAUD (sanity/uart_scan.txt)"
 	elif [ -n "$ip" ]; then
 		UART0=$ip; BAUD=$ib; PORTS_OK=0
 		[ "$UART1" = "$UART0" ] && for t in "${SPORTS[@]}"; do [ "$t" != "$UART0" ] && { UART1=$t; break; }; done
@@ -750,13 +726,8 @@ show_menu() {
 	local i
 	echo
 	echo "  ==================================== SANITY TESTS ===================================="
-	if single_uart; then
-		printf '  ONE UART %s @%s (I-Class + C-Class) · tests %s · both-core tests run %s · ports %s\n' "$UART0" "$BAUD" "${TESTS_FILE##*/}" \
-			"$(for c in $SEQ_ORDER; do printf '%s ' "$(cname "$c")"; done | sed 's/ $//; s/ / then /')" "$([ "$PORTS_OK" = 1 ] && echo checked || echo 'NOT checked')"
-	else
-		printf '  UART0 = I-Class (GDB :3333) = %s     UART1 = C-Class (GDB :3334) = %s     @%s · tests %s · ports %s\n' \
-			"$UART0" "$UART1" "$BAUD" "${TESTS_FILE##*/}" "$([ "$PORTS_OK" = 1 ] && echo checked || echo 'NOT checked')"
-	fi
+	printf '  UART0 = I-Class (GDB :3333) = %s     UART1 = C-Class (GDB :3334) = %s     @%s · tests %s · ports %s\n' \
+		"$UART0" "$UART1" "$BAUD" "${TESTS_FILE##*/}" "$([ "$PORTS_OK" = 1 ] && echo checked || echo 'NOT checked')"
 	for i in "${!T_ID[@]}"; do
 		printf '   %2d) [%s] %-32s %s\n' $((i + 1)) "$([ "${ON[i]}" = 1 ] && echo x || echo ' ')" "${T_ID[i]}" "${T_TITLE[i]}"
 	done
@@ -821,8 +792,7 @@ engine() {
 	trap engine_cleanup EXIT
 	trap '[ -n "$CUR_TEST" ] && record "$CUR_TEST" ABORTED "session or sanity window closed while it ran"; engine_cleanup; exit 1' HUP TERM
 	trap 'STOP_ALL=1' INT
-	status "$SD" "SANITY: start - UART0 (I-Class) $UART0, UART1 (C-Class) $UART1 @ $BAUD, ${UART_MODE:-dual} UART, tests ${TESTS_FILE##*/}, profile $(basename "$PROFILE" .mc)"
-	single_uart && : > "$SD/.single_uart"
+	status "$SD" "SANITY: start - UART0 (I-Class) $UART0, UART1 (C-Class) $UART1 @ $BAUD, tests ${TESTS_FILE##*/}, profile $(basename "$PROFILE" .mc)"
 
 	if [ "${STANDALONE:-0}" = 1 ]; then
 		# the debug session's logging relays still read the same ttys; a second reader would split the bytes with the sanity capture

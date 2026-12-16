@@ -83,7 +83,7 @@ CLEAN_SCRIPT='
 self=$$; par=$PPID
 devs=$(lsusb -d 1366: 2>/dev/null | awk "{printf \"/dev/bus/usb/%s/%s\n\", \$2, substr(\$4,1,3)}")
 ttys=$(ls /dev/ttyUSB* /dev/ttyACM* 2>/dev/null)
-pids="$(pgrep -f "(^|/)openocd[^/ ]*( |$)")"
+pids="$(pgrep -f "(^|/)openocd[^/ ]*( |$)") $(pgrep -x hw_server) $(pgrep -x cs_server)"   # Vivado hw_server/cs_server hold the VCU118 USB-JTAG
 for d in $devs $ttys; do pids="$pids $(fuser "$d" 2>/dev/null)"; done
 for p in 3333 3334 4444 6666; do pids="$pids $(fuser -n tcp $p 2>/dev/null)"; done
 pids=$(printf "%s\n" $pids | grep -E "^[0-9]+$" | sort -un | grep -vxE "$self|$par")
@@ -101,7 +101,7 @@ echo "BUSY$busy"
 clean_fpga_pc() {
 	local out line n=0
 	if [ "${BRINGUP_NO_CLEAN:-0}" = 1 ]; then status "$SD" "CLEAN: skipped (BRINGUP_NO_CLEAN=1)"; return 0; fi
-	say "cleanup on the FPGA PC: stopping every OpenOCD and anything holding the J-Link, ports 3333/3334/4444/6666 or the UARTs"
+	say "cleanup on the FPGA PC: stopping every OpenOCD, Vivado hw_server/cs_server and anything holding the J-Link, ports 3333/3334/4444/6666 or the UARTs"
 	out=$(printf '%s\n' "$CLEAN_SCRIPT" | target_in "${ASKPASS_ENV}sudo $SUDO_A bash -s" 2>&1)
 	while IFS= read -r line; do
 		case $line in

@@ -40,15 +40,12 @@ collect_logs() {  # collect_logs <session-folder> <log-folder-on-FPGA-PC>
 	for n in uart0 uart1; do                                   # sanity mode: its UART captures are the session's UART logs
 		[ -s "$SD/$n.log" ] || [ ! -s "$SD/sanity/${n}_full.log" ] || mv -f "$SD/sanity/${n}_full.log" "$SD/$n.log"
 	done
-	if [ -f "$SD/.single_uart" ] && [ -s "$SD/uart0.log" ] && [ ! -s "$SD/uart1.log" ]; then   # one shared UART: both cores in one log
-		cp -f "$SD/uart0.log" "$SD/uart1.log"
-	fi
 	{
 		echo "Session : $SD"
 		echo "Stopped : $(date '+%F %T')"
 		echo
 		for f in status.log openocd.log gdb_cpu0.log gdb_cpu1.log gdb_cpu0_clean.log gdb_cpu1_clean.log uart0.log uart1.log $([ -d "$SD/sanity" ] && echo sanity/report.txt); do
-			if [ -s "$SD/$f" ]; then printf '  %-20s %s bytes%s\n' "$f" "$(stat -c %s "$SD/$f")" "$([ "$f" = uart1.log ] && [ -f "$SD/.single_uart" ] && echo '  (same UART as uart0.log - single-UART bitstream)')"
+			if [ -s "$SD/$f" ]; then printf '  %-20s %s bytes\n' "$f" "$(stat -c %s "$SD/$f")"
 			else printf '  %-20s MISSING\n' "$f"; fi
 		done
 		for n in uart0 uart1; do
@@ -57,8 +54,8 @@ collect_logs() {  # collect_logs <session-folder> <log-folder-on-FPGA-PC>
 	} > "$SD/SUMMARY.txt"
 }
 
-uart_saved() {  # uart_saved <log-folder-on-FPGA-PC>: true when the gtkterm log(s) exist and are not empty (one with a shared UART)
-	if [ -f "$SD/.single_uart" ]; then target_sh "[ -s '$1/uart0.log' ]"; else target_sh "[ -s '$1/uart0.log' ] && [ -s '$1/uart1.log' ]"; fi
+uart_saved() {  # uart_saved <log-folder-on-FPGA-PC>: true when both gtkterm logs exist and are not empty
+	target_sh "[ -s '$1/uart0.log' ] && [ -s '$1/uart1.log' ]"
 }
 
 # ---- the single full exit ----
@@ -216,11 +213,6 @@ if [ "$CHECK_ONLY" = 0 ] && [ "${BRINGUP_AUTO:-0}" = 0 ] && [ -f "$CRED_F" ]; th
 fi
 
 # ---- 2. find the tools on the FPGA PC (asks only for what it cannot resolve), then the PASS/FAIL table ----
-# OpenOCD, its J-Link .cfg and the RISC-V GDB come straight from the team's folder on the FPGA PC: never asked.
-FPGA_SW_DIR=/home/s2c_testuser/software_testing
-FPGA_OPENOCD_BIN=$FPGA_SW_DIR/openocd
-FPGA_OPENOCD_CFG=$(target_sh "ls -1 $FPGA_SW_DIR/*jlink*.cfg $FPGA_SW_DIR/*.cfg 2>/dev/null | head -n 1")
-FPGA_GDB_BIN=$FPGA_SW_DIR/gcc/riscv64/bin/riscv64-unknown-elf-gdb
 resolve_paths fpga
 check_group fpga 1 || exit 1
 derive
@@ -334,18 +326,12 @@ if [ "$SANITY_MODE" = 0 ]; then                       # sanity mode reads the po
 		pv=P$n; if [ -n "${!pv}" ] && ! target_sh "[ -e '${!pv}' ]"; then say "UART$n port ${!pv} not found on the FPGA PC - set it by hand in its gtkterm"; printf -v "$pv" '%s' ""; fi
 	done
 	MANUAL_UART=1
-	SINGLE=0; { [ "${UART_MODE:-dual}" = single ] || { [ -n "$P0" ] && [ "$P0" = "$P1" ]; }; } && SINGLE=1
-	if [ "$SINGLE" = 1 ]; then                        # one shared UART: one gtkterm (two windows cannot hold one port)
-		: > "$SD/.single_uart"
-		if [ -n "$P0" ]; then launch_gtkterm uart0 "$P0" "$B0"; else launch_gtkterm uart0; fi
-		status "$SD" "UART: one shared UART ${P0:-set by hand} @ $B0 (I-Class + C-Class) - save the gtkterm output by hand"
-	else
-		for n in 0 1; do
-			pv=P$n; bv=B$n
-			if [ -n "${!pv}" ]; then launch_gtkterm uart$n "${!pv}" "${!bv}"; else launch_gtkterm uart$n; fi
-		done
-		status "$SD" "UART: gtkterm on UART0 (I-Class) ${P0:-set by hand} @ $B0, UART1 (C-Class) ${P1:-set by hand} @ $B1 - save the output by hand"
-	fi
+	[ -n "$P0" ] && [ "$P0" = "$P1" ] && { say "UART0 and UART1 are both $P0 - the VCU118 build has two UARTs; set UART1 by hand in its gtkterm"; P1=""; }
+	for n in 0 1; do
+		pv=P$n; bv=B$n
+		if [ -n "${!pv}" ]; then launch_gtkterm uart$n "${!pv}" "${!bv}"; else launch_gtkterm uart$n; fi
+	done
+	status "$SD" "UART: gtkterm on UART0 (I-Class) ${P0:-set by hand} @ $B0, UART1 (C-Class) ${P1:-set by hand} @ $B1 - save the output by hand"
 fi
 
 # OpenOCD is "up" only when THIS session's OpenOCD says so in its own log, stays free of fatal errors for a settle time,

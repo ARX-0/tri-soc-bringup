@@ -1,7 +1,0 @@
-there is a start_to_finish3.tcl within s2c_testuser i want that script to be used , so make sure as soon as the script automatically logins it , it runs this script at /home/s2c_testuser/software_testing/start_to_finish3.tcl
-
-and also its a tcl script which ends with 
-
-% as a prompt after it completes running , ive been using control C to exit so far , so how would you handle this 
-
-also 

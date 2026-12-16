@@ -4,12 +4,11 @@
 # It never holds the FPGA PC's IP or any password: those are asked, or read from the profile's credentials file (below).
 
 PROFILE_DIR="$HERE/profiles"
-PROFILE_KEYS="LOG_ROOT SANITY_DIR TESTS UART0 UART1 BAUD UART_MODE UART0_TX UART1_TX PORTS_OK DEFAULT_TESTS LINUX_ELF LINUX_IMAGE LINUX_IMAGE_ADDR CCLASS_ELF"
+PROFILE_KEYS="LOG_ROOT SANITY_DIR TESTS UART0 UART1 BAUD UART0_TX UART1_TX PORTS_OK DEFAULT_TESTS LINUX_ELF LINUX_IMAGE LINUX_IMAGE_ADDR CCLASS_ELF"
 
 profile_defaults() {
 	LOG_ROOT=""; SANITY_DIR=""; UART0=""; UART1=""; BAUD=115200
 	TESTS=""               # sanity tests file in the bringup folder (empty = sanity.tests); SANITY_TESTS=<path> overrides it
-	UART_MODE=dual         # dual = each core has its own UART (cores run together); single = one shared UART (cores run one after another)
 	UART0_TX=0x100004      # UART0 transmit register (I-Class side), used by the port check
 	UART1_TX=0x100104      # UART1 transmit register (C-Class side)
 	PORTS_OK=0             # 1 = the port check confirmed which ttyUSB is UART0 / UART1
@@ -55,7 +54,6 @@ PROFILE_FIELDS=(
 "UART0|UART0 port - I-Class (hart 0)"
 "UART1|UART1 port - C-Class (hart 1)"
 "BAUD|baud"
-"UART_MODE|UART mode (dual = 2 UARTs, cores together; single = 1 UART, one core at a time)"
 "UART0_TX|UART0 TX register (port check)"
 "UART1_TX|UART1 TX register (port check)"
 "PORTS_OK|ports checked (1 = yes, 0 = check again)"
@@ -182,8 +180,8 @@ pick_profile() {  # sets PROFILE (path of the chosen .mc file)
 		echo; echo "  Configuration profiles (bringup/profiles/*.mc):"
 		for i in "${!files[@]}"; do
 			f=${files[i]}; profile_load "$f"
-			printf '    %d) %-14s tests %s  UART0 %s / UART1 %s @%s  %s UART  ports %s  log: %s\n' $((i + 1)) "$(basename "$f" .mc)" \
-				"${TESTS:-sanity.tests}" "${UART0:-?}" "${UART1:-?}" "$BAUD" "${UART_MODE:-dual}" "$([ "$PORTS_OK" = 1 ] && echo checked || echo 'not checked')" "${LOG_ROOT:-?}"
+			printf '    %d) %-14s tests %s  UART0 %s / UART1 %s @%s  ports %s  log: %s\n' $((i + 1)) "$(basename "$f" .mc)" \
+				"${TESTS:-sanity.tests}" "${UART0:-?}" "${UART1:-?}" "$BAUD" "$([ "$PORTS_OK" = 1 ] && echo checked || echo 'not checked')" "${LOG_ROOT:-?}"
 		done
 		echo "    n) new profile    e<number>) edit a profile    d<number>) delete a profile"
 		read -r -p "  choose [1]: " ans || die "input closed"

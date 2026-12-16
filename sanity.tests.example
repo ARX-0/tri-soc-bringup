@@ -30,7 +30,3 @@ add_test demo3 "Example: a folder of binaries"   batch  example_dir core0_set co
 # UART AUTO search (sanity start menu 1, or u in the menu): when the C-Class UART TX register is not writable,
 # the search runs the core-1 ELF of the FIRST 'both' test below (a short hello is ideal) and looks for its text.
 # Several test lists: SANITY_TESTS=$PWD/sanity_<name>.tests ./bringup.sh  (sanity_*.tests is git-ignored)
-#
-# One shared UART (profile UART_MODE=single, set by AUTO when both cores print on one port):
-#   'both' tests run one core at a time, each judged only on its own text; order from SEQ_ORDER (default "1 0" = C-Class first).
-#   Two-UART setups (UART_MODE=dual, the default) run both cores together as before.
